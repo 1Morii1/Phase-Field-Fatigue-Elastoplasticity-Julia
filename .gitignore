@@ -1,0 +1,14 @@
+# Simulation outputs
+results_*/
+*.msh
+*.vtu
+*.vtp
+*.pvd
+*.png
+*.csv
+*.log
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
