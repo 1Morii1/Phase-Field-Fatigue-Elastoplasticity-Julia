@@ -26,19 +26,21 @@ include("visualization.jl")
 
 export MaterialData, elastic_stiffness_2D,
        yield_stress, yield_stress_derivative, plastic_strain_energy,
-       PlasticStateData, copy_plastic_state,
+       PlasticStateData, copy_plastic_state, copy_plastic_states!,
        elastic_stress_components_plane_strain, von_mises_eq_3d,
-       return_mapping!,
+       effective_von_mises, return_mapping!,
        tensile_elastic_strain_energy, tensile_elastic_strain_energy_components,
        principal_strains_2D, update_history_variable,
        g_degradation,
        fatigue_degradation_threshold, fatigue_degradation_smooth,
        solve_phase_field,
-       compute_stress!, solve_displacement, solve_equilibrium,
+       compute_stress!, compute_effective_von_mises,
+       solve_displacement, solve_equilibrium,
        project_to_fe_space, array_to_fe_field,
        QPScalarField, QPTensor2DField,
        build_qp_info, qp_scalar_cellfield, qp_tensor_cellfield, qp_to_cell_mean,
-       plot_cell_scalar_png, plot_mesh_png, track_crack_tip_x, write_state_vtk,
+       plot_cell_scalar_png, plot_mesh_png,
+       track_crack_tip_x, track_crack_tip_y, write_state_vtk,
        ε
 
 end # module

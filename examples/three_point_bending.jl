@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 # ============================================================================
-# Three-point bending (3PB) fatigue specimen
-# Reproduces Section 4.4 / Fig. 13 & Fig. 14 of the manuscript.
+# Three-point bending (SENB / 3PB) fatigue specimen
+# Reproduces Section 4.4 / Fig. 13 & Fig. 14 of Article.pdf.
 #
 # Environment overrides (optional):
 #   TPB_CYCLES=<n>   number of cycles            (default: 350)
@@ -15,9 +15,10 @@ using Gmsh: gmsh
 using Gridap, Gridap.Geometry, Gridap.TensorValues, Gridap.CellData
 using Gridap.FESpaces, Gridap.Algebra
 using Gridap.Geometry: get_node_coordinates, get_cell_coordinates
-using GridapGmsh, LinearAlgebra, Statistics, Printf, Plots; gr(show=false)
-using DelimitedFiles
+using GridapGmsh, LinearAlgebra, Statistics, Printf
 ENV["GKSwstype"] = "100"
+using Plots; gr(show=false)
+using DelimitedFiles
 
 include(joinpath(@__DIR__, "..", "src", "ElastoPlasticFatiguePF.jl"))
 using .ElastoPlasticFatiguePF
@@ -36,12 +37,12 @@ const C_tensor = elastic_stiffness_2D(mat)
 const l0 = 0.1; const Gc = 2.7; const αT = 2.25
 const η_stab = 1e-8; const η_plastic = 1.0
 
-const u_max = 0.02; const R_load = 0.0; const u_min = 0.0
+const u_max = 0.02; const R_load = 0.0; const u_min = R_load * u_max
 
 const N_CYCLES = parse(Int, get(ENV, "TPB_CYCLES", "350"))
 const N_STEPS_PER_CYCLE = 20
-const max_stagger = 5; const stagger_tol = 1e-3
-const n_picard = 15; const picard_tol = 1e-4
+const max_stagger = 10; const stagger_tol = 1e-3
+const n_picard = 50; const picard_tol = 1e-4
 const h_fine = parse(Float64, get(ENV, "TPB_HFINE", "0.08"))
 const h_coarse = 1.0
 const h_sup = parse(Float64, get(ENV, "TPB_HSUP", "0.25"))
@@ -50,7 +51,7 @@ const FORCE_GC_EVERY = 20
 const SNAP_CYCLES = Tuple(parse.(Int, split(get(ENV, "TPB_SNAP", "50,150,250,350"), ",")))
 
 # ============================================================================
-# Mesh
+# Mesh (with 0D boundary endpoints tagged for GridapGmsh)
 # ============================================================================
 function create_mesh()
     gmsh.initialize()
@@ -95,10 +96,16 @@ function create_mesh()
     gmsh.model.setPhysicalName(2, 1, "Domain")
     gmsh.model.addPhysicalGroup(1, [l1b], 1)
     gmsh.model.setPhysicalName(1, 1, "support_left")
+    gmsh.model.addPhysicalGroup(0, [p_s1a, p_s1b], 11)
+    gmsh.model.setPhysicalName(0, 11, "support_left_pts")
     gmsh.model.addPhysicalGroup(1, [l5b], 2)
     gmsh.model.setPhysicalName(1, 2, "support_right")
+    gmsh.model.addPhysicalGroup(0, [p_s2a, p_s2b], 12)
+    gmsh.model.setPhysicalName(0, 12, "support_right_pts")
     gmsh.model.addPhysicalGroup(1, [l8], 3)
     gmsh.model.setPhysicalName(1, 3, "load_top")
+    gmsh.model.addPhysicalGroup(0, [p8, p9], 13)
+    gmsh.model.setPhysicalName(0, 13, "load_top_pts")
     gmsh.model.addPhysicalGroup(1, [l7, l9], 4)
     gmsh.model.setPhysicalName(1, 4, "top_side")
 
@@ -122,16 +129,23 @@ end
 function run_simulation()
     mkpath(OUTPUT_DIR)
     println("\n" * "="^70)
-    println("  Three-point bending -- Fig. 13/14")
+    println("  Three-point bending (SENB) -- Section 4.4 / Fig. 13-14")
     println("="^70)
 
     mesh_file = create_mesh()
     model = GmshDiscreteModel(mesh_file)
-    Ω = Triangulation(model); dΩ = Measure(Ω, 2)
+    labels = get_face_labeling(model)
+    add_tag_from_tags!(labels, "support_left_all",  ["support_left",  "support_left_pts"])
+    add_tag_from_tags!(labels, "support_right_all", ["support_right", "support_right_pts"])
+    add_tag_from_tags!(labels, "load_top_all",      ["load_top",      "load_top_pts"])
+
+    Ω = Triangulation(model)
+    @assert num_cell_dims(Ω) == 2 && num_cells(Ω) > 0 "Mesh generation produced no 2D triangles"
+    dΩ = Measure(Ω, 2)
 
     reffe_u = ReferenceFE(lagrangian, VectorValue{2,Float64}, 1)
     V_u = TestFESpace(model, reffe_u, conformity=:H1,
-                      dirichlet_tags=["support_left", "support_right", "load_top"],
+                      dirichlet_tags=["support_left_all", "support_right_all", "load_top_all"],
                       dirichlet_masks=[(true, true), (false, true), (false, true)])
 
     V_s = TestFESpace(model, ReferenceFE(lagrangian, Float64, 1), conformity=:H1)
@@ -142,92 +156,89 @@ function run_simulation()
     qc = CellQuadrature(Ω, 2); cpc = get_cell_points(qc)
     n_cells = num_cells(Ω)
     println("  Nodes: $(num_vertices(model)), Elements: $(n_cells)")
+    flush(stdout)
 
-    plastic_states = [PlasticStateData() for _ in 1:n_cells]
-    H_prev = CellState(0.0, dΩ)
-    ᾱ_acc = zeros(n_cells); α_prev = zeros(n_cells)
+    plastic_states     = [PlasticStateData() for _ in 1:n_cells]
+    plastic_step_start = [PlasticStateData() for _ in 1:n_cells]
+    H_arr   = zeros(Float64, n_cells)
+    H_trial = zeros(Float64, n_cells)
+    ᾱ_acc   = zeros(Float64, n_cells)
+    ᾱ_trial = zeros(Float64, n_cells)
+    α_prev  = zeros(Float64, n_cells)
+    α_trial = zeros(Float64, n_cells)
+    ψ_t     = zeros(Float64, n_cells)
+
     sh = interpolate_everywhere(x -> 0.0, U_s)
-
     u_bot(x)     = VectorValue(0.0, 0.0)
     u_load(x, u) = VectorValue(0.0, -u)
 
-    U_u = TrialFESpace(V_u, [u_bot, u_bot, x -> u_load(x, 0.0)])
+    U_u = TrialFESpace(V_u, [u_bot, u_bot, x -> u_load(x, u_min)])
     uh = zero(U_u)
 
     n_half = N_STEPS_PER_CYCLE ÷ 2
-    load_steps   = range(u_min, u_max, length=n_half + 1)
+    load_steps   = range(u_min, u_max, length=n_half + 1)[2:end]
     unload_steps = range(u_max, u_min, length=n_half + 1)[2:end]
+    cycle_steps  = vcat(collect(load_steps), collect(unload_steps))
     cycle_hist = Int[]; a_hist = Float64[]; da_hist = Float64[]
-    ψ_t = zeros(n_cells)
 
     cell_coords = get_cell_coordinates(Ω)
-    println("  Starting fatigue cycling...")
+    println("  Starting fatigue cycling ($(N_CYCLES) cycles, $(length(cycle_steps)) substeps/cycle)...")
     flush(stdout)
 
     for cur in 1:N_CYCLES
         t0 = time()
-        for (_, ur) in [("load", load_steps), ("unload", unload_steps)]
-            for uv in ur
-                U_u = TrialFESpace(V_u, [u_bot, u_bot, x -> u_load(x, uv)])
-                plastic_step_start = [copy_plastic_state(ps) for ps in plastic_states]
+        for uv in cycle_steps
+            U_u = TrialFESpace(V_u, [u_bot, u_bot, x -> u_load(x, uv)])
+            copy_plastic_states!(plastic_step_start, plastic_states)
+            sh_step_start = sh
 
-                # ---- Staggered (u, s) loop with plastic state rollback ----
-                for _ in 1:max_stagger
-                    for i in 1:n_cells
-                        plastic_states[i].εp    = plastic_step_start[i].εp
-                        plastic_states[i].εp33  = plastic_step_start[i].εp33
-                        plastic_states[i].εp_eq = plastic_step_start[i].εp_eq
-                    end
+            # ---- Coupled staggered (u, d) loop with full step-start rollback ----
+            for _ in 1:max_stagger
+                copy_plastic_states!(plastic_states, plastic_step_start)
 
-                    uh = solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω,
-                                           uh, cpc, mat, C_tensor, η_stab;
-                                           max_picard=n_picard, picard_tol=picard_tol)
+                uh = solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω,
+                                       uh, cpc, mat, C_tensor, η_stab;
+                                       max_picard=n_picard, picard_tol=picard_tol)
 
-                    ε_qp = evaluate(ε(uh), cpc)
-                    for i in 1:n_cells
-                        ψp = plastic_strain_energy(mat, plastic_states[i].εp_eq)
-                        mx = 0.0
-                        for q in 1:length(ε_qp[i])
-                            mx = max(mx, tensile_elastic_strain_energy(
-                                         ε_qp[i][q], plastic_states[i], mat))
-                        end
-                        ψ_t[i] = mx + η_plastic * ψp
-                    end
-                    update_state!(update_history_variable, H_prev, FEFunction(V_dg0, ψ_t))
-
-                    so = copy(get_free_dof_values(sh))
-                    Hf = project_to_fe_space(H_prev, V_L2, dΩ)
-                    af = array_to_fe_field(ᾱ_acc, V_dg0, V_L2, dΩ)
-                    sh = solve_phase_field(sh, Hf, af, V_s, U_s, dΩ;
-                                           Gc=Gc, l0=l0, αT=αT,
-                                           fatigue_func=fatigue_degradation_threshold)
-                    res = norm(get_free_dof_values(sh) - so) /
-                          (norm(get_free_dof_values(sh)) + 1e-10)
-                    res < stagger_tol && break
-                end
-
-                # Accumulate fatigue driving force once per converged load step
+                ε_qp = evaluate(ε(uh), cpc)
                 s_qp = evaluate(sh, cpc)
                 for i in 1:n_cells
-                    gs = (1.0 - clamp(s_qp[i][1], 0.0, 1.0))^2 + η_stab
+                    ψp = plastic_strain_energy(mat, plastic_states[i].εp_eq)
+                    ψe = tensile_elastic_strain_energy(ε_qp[i][1], plastic_states[i], mat)
+                    ψ_t[i]     = ψe + η_plastic * ψp
+                    H_trial[i] = max(H_arr[i], ψ_t[i])
+
+                    s_qps = s_qp[i]
+                    s_mean = 0.0
+                    nqp = length(s_qps)
+                    @inbounds for q in 1:nqp
+                        s_mean += clamp(Float64(s_qps[q]), 0.0, 1.0)
+                    end
+                    s_cell = s_mean / max(nqp, 1)
+                    gs = (1.0 - s_cell)^2 + η_stab
                     αi = gs * ψ_t[i]
-                    ᾱ_acc[i] += max(αi - α_prev[i], 0.0)
-                    α_prev[i] = αi
+                    α_trial[i] = αi
+                    ᾱ_trial[i] = ᾱ_acc[i] + max(αi - α_prev[i], 0.0)
                 end
+
+                Hf = array_to_fe_field(H_trial, V_dg0, V_L2, dΩ)
+                af = array_to_fe_field(ᾱ_trial, V_dg0, V_L2, dΩ)
+                sh_new = solve_phase_field(sh_step_start, Hf, af, V_s, U_s, dΩ;
+                                           Gc=Gc, l0=l0, αT=αT,
+                                           fatigue_func=fatigue_degradation_threshold)
+                res = norm(get_free_dof_values(sh_new) - get_free_dof_values(sh)) /
+                      (norm(get_free_dof_values(sh_new)) + 1e-10)
+                sh = sh_new
+                res < stagger_tol && break
             end
+
+            # Commit converged substep state once
+            copyto!(H_arr, H_trial)
+            copyto!(ᾱ_acc, ᾱ_trial)
+            copyto!(α_prev, α_trial)
         end
 
-        # Track crack tip (vertical direction from notch tip; a = y_max)
-        coords_n = get_node_coordinates(Ω)
-        s_vals   = get_free_dof_values(sh)
-        y_max    = notch_depth
-        for i in eachindex(s_vals)
-            x, y = coords_n[i][1], coords_n[i][2]
-            if abs(x - x_load) < 2*l0 && y > notch_depth - l0 && s_vals[i] > 0.5
-                y_max = max(y_max, y)
-            end
-        end
-        a_total = y_max
+        a_total = track_crack_tip_y(sh, Ω, notch_depth, x_load, l0)
         push!(cycle_hist, cur); push!(a_hist, a_total); push!(da_hist, a_total - notch_depth)
 
         if cur in SNAP_CYCLES
@@ -237,16 +248,16 @@ function run_simulation()
                 title="Three-point bending | N=$(cur), a=$(round(a_total, digits=3)) mm",
                 out_file=joinpath(OUTPUT_DIR, "damage_N$(lpad(cur,4,'0')).png"),
                 dpi=220, cmap=:jet, vmin=0.0, vmax=1.0)
-            epspeq_cf = CellField([ps.εp_eq for ps in plastic_states], Ω)
-            psip_cf   = CellField([plastic_strain_energy(mat, ps.εp_eq)
-                                   for ps in plastic_states], Ω)
-            αbar_cf   = CellField(copy(ᾱ_acc), Ω)
+            epspeq_cf  = CellField([ps.εp_eq for ps in plastic_states], Ω)
+            psip_cf    = CellField([plastic_strain_energy(mat, ps.εp_eq) for ps in plastic_states], Ω)
+            sigmaeq_cf = CellField(compute_effective_von_mises(uh, plastic_states, mat, Ω, cpc), Ω)
+            αbar_cf    = CellField(copy(ᾱ_acc), Ω)
             write_state_vtk(Ω, joinpath(OUTPUT_DIR, "result_N$(lpad(cur,4,'0'))");
                             d=sh, u=uh, epspeq=epspeq_cf, psip=psip_cf,
-                            alpha_bar=αbar_cf, nsubcells=2)
+                            sigmaeq=sigmaeq_cf, alpha_bar=αbar_cf, nsubcells=2)
         end
 
-        if cur == 1 || cur % 10 == 0 || cur == N_CYCLES
+        if cur == 1 || cur % 10 == 0 || cur in SNAP_CYCLES || cur == N_CYCLES
             max_s = maximum(get_free_dof_values(sh))
             @printf("  N=%5d  max(s)=%.4f  max(ᾱ)=%.3f  a=%.4f mm  da=%.4f mm  (%.1fs)\n",
                     cur, max_s, maximum(ᾱ_acc), a_total, a_total - notch_depth, time() - t0)

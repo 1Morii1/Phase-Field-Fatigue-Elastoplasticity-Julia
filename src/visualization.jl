@@ -65,16 +65,17 @@ function plot_mesh_png(model, out_file::String; title::String = "Mesh")
 end
 
 """
-    write_state_vtk(Ω, file; d, u, epspeq, psip, alpha_bar, nsubcells=2)
+    write_state_vtk(Ω, file; d, u, epspeq, psip, sigmaeq, alpha_bar, nsubcells=2)
 
-Write the five fields required by Table B.2 (`d`, `u`, `epspeq`, `psip`, `alpha_bar`)
-to a `.vtu` file. Any field passed as `nothing` is skipped.
+Write the six fields listed in Table B.2 (`d`, `u`, `epspeq`, `psip`, `sigmaeq`,
+`alpha_bar`) to a `.vtu` file. Any field passed as `nothing` is skipped.
 """
 function write_state_vtk(Ω, file::String;
                          d = nothing,
                          u = nothing,
                          epspeq = nothing,
                          psip = nothing,
+                         sigmaeq = nothing,
                          alpha_bar = nothing,
                          nsubcells::Int = 2)
     fields = Pair{String,Any}[]
@@ -82,6 +83,7 @@ function write_state_vtk(Ω, file::String;
     u         !== nothing && push!(fields, "u"         => u)
     epspeq    !== nothing && push!(fields, "epspeq"    => epspeq)
     psip      !== nothing && push!(fields, "psip"      => psip)
+    sigmaeq   !== nothing && push!(fields, "sigmaeq"   => sigmaeq)
     alpha_bar !== nothing && push!(fields, "alpha_bar" => alpha_bar)
     isempty(fields) && return nothing
     writevtk(Ω, file, cellfields = fields, nsubcells = nsubcells)
@@ -105,4 +107,23 @@ function track_crack_tip_x(sh, Ω, x0::Float64, y_crack::Float64,
         end
     end
     return x_max
+end
+
+"""
+    track_crack_tip_y(sh, Ω, y0, x_crack, l0; tol=0.5)
+
+Track the crack tip position along the y-axis (for vertical cracks, e.g. SENB).
+"""
+function track_crack_tip_y(sh, Ω, y0::Float64, x_crack::Float64,
+                           l0::Float64; tol::Float64 = 0.5)
+    coords = get_node_coordinates(Ω)
+    s_vals = get_free_dof_values(sh)
+    y_max  = y0
+    for i in eachindex(s_vals)
+        x, y = coords[i][1], coords[i][2]
+        if y > y0 - l0 && abs(x - x_crack) < 2.0 * l0 && s_vals[i] > tol
+            y_max = max(y_max, y)
+        end
+    end
+    return y_max
 end

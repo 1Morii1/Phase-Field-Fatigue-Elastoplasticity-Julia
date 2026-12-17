@@ -4,7 +4,9 @@
     compute_stress!(uh, sh, plastic_states, mat, η_stab, Ω, cell_points,
                     update_state) -> Vector{SymTensorValue{2}}
 
-Evaluate the constitutive response at each cell centroid.
+Evaluate the constitutive response per cell (strain is constant on P1 triangles;
+phase field is averaged over the cell's quadrature points, which equals the
+exact centroid value for symmetric rules on P1 elements).
 """
 function compute_stress!(
     uh, sh,
@@ -23,7 +25,13 @@ function compute_stress!(
 
     for i in 1:n_cells
         ε_cell = ε_at_qp[i][1]
-        s_cell = clamp(s_at_qp[i][1], 0.0, 1.0)
+        s_qps  = s_at_qp[i]
+        s_mean = 0.0
+        nqp    = length(s_qps)
+        @inbounds for q in 1:nqp
+            s_mean += clamp(Float64(s_qps[q]), 0.0, 1.0)
+        end
+        s_cell = s_mean / max(nqp, 1)
         σ_values[i] = return_mapping!(ε_cell, plastic_states[i],
                                       mat, s_cell, η_stab,
                                       update_state=update_state)
@@ -33,14 +41,35 @@ function compute_stress!(
 end
 
 """
-    solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh_prev, cell_points,
-                      mat, C_tensor, η_stab; max_picard=15, picard_tol=1e-4,
-                      extra_load=nothing) -> FEFunction
+    compute_effective_von_mises(uh, plastic_states, mat, Ω, cell_points) -> Vector{Float64}
 
-Picard iteration for the elastoplastic equilibrium problem at a fixed load
-level. `extra_load(v)` may return an additional linear-form term (e.g. surface
-tractions). Plastic state is rolled back to the step-initial state at every
-Picard iteration and updated in place at convergence.
+Compute per-cell undamaged effective von Mises stress σ̃_eq (Table B.2 `sigmaeq`).
+"""
+function compute_effective_von_mises(
+    uh,
+    plastic_states::Vector{PlasticStateData},
+    mat::MaterialData,
+    Ω, cell_points
+)
+    ε_at_qp = evaluate(ε(uh), cell_points)
+    n_cells = num_cells(Ω)
+    σ_eq    = Vector{Float64}(undef, n_cells)
+    for i in 1:n_cells
+        σ_eq[i] = effective_von_mises(ε_at_qp[i][1], plastic_states[i], mat)
+    end
+    return σ_eq
+end
+
+"""
+    solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh_prev, cell_points,
+                      mat, C_tensor, η_stab; max_picard=50, picard_tol=1e-4,
+                      extra_load=nothing, strict=false) -> FEFunction
+
+Picard iteration for the elastoplastic equilibrium problem (Eq. 24) at a fixed
+load level and phase field `sh`. The stiffness matrix is assembled and
+LU-factorized once per call; convergence requires the discrete equilibrium
+residual `‖A u - b(εp_new)‖ / max(‖b‖, ‖A u‖)` to fall below `picard_tol`
+after updating the plastic state.
 """
 function solve_equilibrium(
     sh, plastic_states,
@@ -50,65 +79,91 @@ function solve_equilibrium(
     mat::MaterialData,
     C_tensor,
     η_stab::Float64;
-    max_picard::Int = 15,
+    max_picard::Int = 50,
     picard_tol::Float64 = 1e-4,
-    extra_load = nothing
+    extra_load = nothing,
+    strict::Bool = false
 )
     g_s(s) = (1.0 - s)^2 + η_stab
+    g_cf   = g_s ∘ sh
     n_cells = num_cells(Ω)
+
+    plastic_start = [copy_plastic_state(ps) for ps in plastic_states]
     plastic_work  = [copy_plastic_state(ps) for ps in plastic_states]
-    plastic_start = [copy_plastic_state(ps) for ps in plastic_work]
 
-    uh = uh_prev
-    for _ in 1:max_picard
-        u_old = copy(get_free_dof_values(uh))
+    a(u, v) = ∫(g_cf * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
+    A    = assemble_matrix(a, U_u, V_u)
+    F_lu = lu(A)
+    uh_D = FEFunction(U_u, zeros(num_free_dofs(U_u)))
 
-        σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-        for i in 1:n_cells
-            σp_in = C_tensor ⊙ plastic_work[i].εp
-            add   = mat.λ * plastic_work[i].εp33
-            σp_vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
+    σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
+    function fill_σp!(vals, pstates)
+        @inbounds for i in 1:n_cells
+            σp_in   = C_tensor ⊙ pstates[i].εp
+            add     = mat.λ * pstates[i].εp33
+            vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
         end
-        σp_field = CellField(σp_vals, Ω)
+        return vals
+    end
 
-        a = (u, v) -> ∫((g_s ∘ sh) * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
-        l = if extra_load === nothing
-            v -> ∫((g_s ∘ sh) * σp_field ⊙ ε(v)) * dΩ
+    function build_rhs(vals)
+        σp_field = CellField(vals, Ω)
+        if extra_load === nothing
+            return assemble_vector(v -> ∫(g_cf * σp_field ⊙ ε(v)) * dΩ - a(uh_D, v), V_u)
         else
-            v -> ∫((g_s ∘ sh) * σp_field ⊙ ε(v)) * dΩ + extra_load(v)
+            return assemble_vector(v -> ∫(g_cf * σp_field ⊙ ε(v)) * dΩ + extra_load(v) - a(uh_D, v), V_u)
         end
+    end
 
-        op = AffineFEOperator(a, l, U_u, V_u)
-        uh = solve(op)
+    fill_σp!(σp_vals, plastic_work)
+    b      = build_rhs(σp_vals)
+    u_free = copy(get_free_dof_values(uh_prev))
+    uh     = uh_prev
 
-        for i in 1:n_cells
-            plastic_work[i].εp    = plastic_start[i].εp
-            plastic_work[i].εp33  = plastic_start[i].εp33
-            plastic_work[i].εp_eq = plastic_start[i].εp_eq
-        end
+    converged = false
+    rel_res   = Inf
+    u_change  = Inf
+
+    for _ in 1:max_picard
+        u_old  = u_free
+        u_free = F_lu \ b
+        uh     = FEFunction(U_u, u_free)
+
+        copy_plastic_states!(plastic_work, plastic_start)
         compute_stress!(uh, sh, plastic_work, mat, η_stab,
                         Ω, cell_points, true)
 
-        u_change = norm(get_free_dof_values(uh) - u_old) /
-                   (norm(get_free_dof_values(uh)) + 1e-10)
-        u_change < picard_tol && break
+        fill_σp!(σp_vals, plastic_work)
+        b_new = build_rhs(σp_vals)
+
+        Au = A * u_free
+        denom_r  = max(norm(b_new), norm(Au), 1e-12)
+        rel_res  = norm(Au - b_new) / denom_r
+        u_change = norm(u_free - u_old) / (norm(u_free) + 1e-12)
+        b = b_new
+
+        if rel_res < picard_tol && (rel_res < 1e-12 || u_change < picard_tol)
+            converged = true
+            break
+        end
     end
 
-    for i in 1:n_cells
-        plastic_states[i].εp    = plastic_work[i].εp
-        plastic_states[i].εp33  = plastic_work[i].εp33
-        plastic_states[i].εp_eq = plastic_work[i].εp_eq
+    if !converged
+        msg = "solve_equilibrium Picard did not converge in $(max_picard) iterations (rel_res=$(rel_res), u_change=$(u_change))"
+        strict ? error(msg) : @warn msg
     end
 
+    copy_plastic_states!(plastic_states, plastic_work)
     return uh
 end
 
 """
     solve_displacement(sh, plastic_states, u_val, V_u, U_u, dΩ, Ω,
                        uh_prev, u_prev, cell_points, mat, C_tensor,
-                       η_stab, u_max; max_picard=10, picard_tol=1e-4) -> FEFunction
+                       η_stab, u_max; max_picard=50, picard_tol=1e-4) -> FEFunction
 
-Picard iteration for the nonlinear displacement problem.
+Single-step elastoplastic equilibrium solve for the prescribed `U_u`.
+(Load-path discretization is handled explicitly by the caller.)
 """
 function solve_displacement(
     sh, plastic_states,
@@ -119,18 +174,10 @@ function solve_displacement(
     C_tensor,
     η_stab::Float64,
     u_max::Float64;
-    max_picard::Int = 10,
+    max_picard::Int = 50,
     picard_tol::Float64 = 1e-4
 )
-    Δu = u_val - u_prev
-    n_substeps = max(1, ceil(Int, abs(Δu) / (u_max / 10.0)))
-    uh = uh_prev
-
-    for _ in 1:n_substeps
-        uh = solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh,
-                               cell_points, mat, C_tensor, η_stab;
-                               max_picard=max_picard, picard_tol=picard_tol)
-    end
-
-    return uh
+    return solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh_prev,
+                             cell_points, mat, C_tensor, η_stab;
+                             max_picard=max_picard, picard_tol=picard_tol)
 end

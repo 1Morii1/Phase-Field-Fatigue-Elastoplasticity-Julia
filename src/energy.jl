@@ -1,5 +1,5 @@
 # Strain energy decomposition and history variable update.
-# Amor volumetric--deviatoric split (Eq. 2) is the default.
+# 3D plane-strain Amor volumetric--deviatoric split (consistent with Eq. 5 & Eq. 17).
 
 """
     tensile_elastic_strain_energy(ε_total, plastic, mat) -> Float64
@@ -60,10 +60,10 @@ end
 # ---- history variable ----
 
 """
-    update_history_variable(ψ_total, H_old) -> (Bool, Float64)
+    update_history_variable(H_old, ψ_total) -> (Bool, Float64)
 
-Irreversibility enforcement: H = max(H_old, ψ_e⁺ + η ψ_p).
+Irreversibility enforcement for Gridap `update_state!`: H = max(H_old, ψ_e⁺ + β ψ_p) (Eq. 18).
 """
-@inline function update_history_variable(ψ_total::Real, H_old::Real)
+@inline function update_history_variable(H_old::Real, ψ_total::Real)
     return (true, max(H_old, ψ_total))
 end

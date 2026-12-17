@@ -1,6 +1,5 @@
-# Material data structure and hardening model for J2 elastoplasticity
-# with power-law isotropic hardening (Eq. 13 in the manuscript).
-# 数值类型为Float64
+# Material data structure and hardening models for J2 elastoplasticity
+# with power-law or linear isotropic hardening (Eqs. 10--12 in Article.pdf).
 
 #定义结构体
 struct MaterialData
@@ -52,7 +51,7 @@ end
 """
     plastic_strain_energy(mat, εp_eq) -> Float64
 
-Analytical integral ψ_p = ∫₀^{εp_eq} σ_y(α) dα  (Eq. 3).
+Analytical integral ψ_p = ∫₀^{εp_eq} σ_y(α) dα  (Eq. 12).
 """
 @inline function plastic_strain_energy(mat::MaterialData, εp_eq::Float64)
     abs(εp_eq) < 1e-12 && return 0.0
@@ -60,7 +59,7 @@ Analytical integral ψ_p = ∫₀^{εp_eq} σ_y(α) dα  (Eq. 3).
         return mat.σy0 * εp_eq + 0.5 * mat.H * εp_eq^2
     end
     if abs(mat.n + 1.0) < 1e-10
-        return mat.σy0 * εp_eq
+        return (mat.σy0^2 / mat.E) * log(1.0 + (mat.E / mat.σy0) * εp_eq)
     end
     term = (1.0 + (mat.E / mat.σy0) * εp_eq)^(mat.n + 1.0)
     return (mat.σy0^2 / mat.E) * (term - 1.0) / (mat.n + 1.0)
