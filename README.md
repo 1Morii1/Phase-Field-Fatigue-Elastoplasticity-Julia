@@ -1,0 +1,127 @@
+# Phase-Field Modeling of Fatigue Crack Growth Coupled with Elastoplasticity (Julia / Gridap)
+
+Open-source Julia / [Gridap.jl](https://github.com/gridap/Gridap.jl) finite-element implementation for 2D plane-strain phase-field fatigue crack growth coupled with $J_2$ elastoplasticity.
+
+Based on:
+
+> P. Zhang, K. Tang, S.-T. Tu, *Phase-field modeling of fatigue crack growth coupled with elastoplasticity: An open-source Julia implementation*, **Theoretical and Applied Fracture Mechanics**, 145 (2026) 105683.  
+> DOI: [10.1016/j.tafmec.2026.105683](https://doi.org/10.1016/j.tafmec.2026.105683)
+
+---
+
+## Features
+
+- **Effective-stress $J_2$ elastoplasticity** (`src/plasticity.jl`, `src/materials.jl`):
+  - Full 3D plane-strain stress/strain tracking ($\varepsilon^e_{33} = -\varepsilon^p_{33}$, $\tilde{\sigma}_{33} \ne 0$) with yield evaluated in the undamaged effective stress space.
+  - Classical von Mises yield criterion $F = \tilde{\sigma}_{\mathrm{eq}} - \kappa(\alpha_p) \le 0$ with exact closed-form return mapping for linear isotropic hardening and safeguarded Newton–bisection return mapping for power-law isotropic hardening.
+- **AT2 phase-field fatigue model** (`src/energy.jl`, `src/phasefield.jl`):
+  - 3D plane-strain Amor volumetric–deviatoric energy split ($\psi^{e+} = \frac{K}{2}\langle\mathrm{tr}\,\boldsymbol{\varepsilon}^e\rangle_+^2 + G\|\mathrm{dev}\,\boldsymbol{\varepsilon}^e\|^2$, $K = \lambda + \frac{2}{3}G$).
+  - Crack-driving history $\mathcal{H} = \max_{\tau \le t}[\psi^{e+} + \beta\psi^p]$ and threshold-based fatigue degradation $f(\bar{\alpha})$.
+  - Coupled staggered $(u, d)$ loop with full step-start state rollback (`plastic_states`, $\mathcal{H}$, $d_{\min}$).
+- **Accelerated & strictly convergent solver** (`src/solver.jl`, `src/phasefield.jl`):
+  - Symmetric positive-definite sparse Cholesky (`CHOLMOD`) with symbolic factorization reuse (`cholesky!`), single-threaded BLAS (`BLAS.set_num_threads(1)`), and exact dependency caching for unchanged $d$ and $(H, f)$.
+  - Safeguarded Anderson Acceleration (`AA(5)`) with discrete equilibrium residual checks ($\|Au - b\|/\max(\|b\|,\|Au\|) < \mathrm{tol}$) and automatic load-substep bisection on non-convergence.
+  - Exact cycle-jump truncation to hit target snapshot cycles without overshoot.
+- **Post-processing** (`src/visualization.jl`):
+  - 6-field VTK/VTU export (`d`, `u`, `epspeq`, `psip`, `sigmaeq`, `alpha_bar`) for ParaView.
+  - Fast color-binned PNG contour export and crack-tip tracking (`data.csv`, `crack_growth.png`).
+
+---
+
+## Repository Structure
+
+```text
+.
+├── Project.toml                   # Julia environment specification
+├── Manifest.toml                  # Locked dependency versions
+├── src/
+│   ├── ElastoPlasticFatiguePF.jl  # Module entry point & exports
+│   ├── materials.jl               # MaterialData, power-law & linear hardening, ψ_p
+│   ├── plasticity.jl              # Plane-strain 3D J2 radial return mapping
+│   ├── energy.jl                  # Amor strain-energy decomposition & history update
+│   ├── phasefield.jl              # AT2 phase-field solver, PhaseFieldCache, f(ᾱ)
+│   ├── solver.jl                  # CHOLMOD + AA(5) equilibrium solver & DisplacementCache
+│   ├── projection.jl              # L2 projection & QP-level helpers
+│   └── visualization.jl           # Batched PNG contours, VTK export, crack-tip tracking
+└── examples/
+    ├── SENT.jl                    # Single-edge notched tension (Section 4.2)
+    ├── compact_tension.jl         # Compact tension specimen (Section 4.3)
+    ├── three_point_bending.jl     # Single-edge notched bending / 3PB (Section 4.4)
+    └── hole_plate.jl              # Perforated plate, force & disp control (Section 4.1)
+```
+
+---
+
+## Installation
+
+Requires **Julia 1.9+** (tested on Julia 1.12 / 1.13).
+
+```bash
+git clone https://github.com/1Morii1/Phase-Field-Fatigue-Elastoplasticity-Julia.git
+cd Phase-Field-Fatigue-Elastoplasticity-Julia
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+---
+
+## Running the Benchmarks
+
+All four benchmark scripts use P1 triangular meshes generated automatically via `Gmsh.jl` (with both 1D boundary curves and 0D endpoint vertices tagged for `GridapGmsh`) and support environment variables for quick coarse-mesh checks or custom runs.
+
+### 1. SENT (Single-Edge Notched Tension)
+
+```bash
+julia --project=. examples/SENT.jl
+```
+
+Optional overrides: `SENT_CYCLES` (default `800`), `SENT_HFINE` (default `0.005`), `SENT_OUT` (default `results_SENT`), `SENT_SNAP` (default `200,450,650`).
+
+### 2. CT (Compact Tension, GH4169 @ 550 °C)
+
+```bash
+julia --project=. examples/compact_tension.jl
+```
+
+Optional overrides: `CT_CYCLES` (default `20000`), `CT_HFINE` (default `0.1`), `CT_HHOLE` (default `0.4`), `CT_BAND` (default `1.0`), `CT_VTIP` (default `14.0`), `CT_AT` (default `5000.0`), `CT_OUT` (default `results_CT`), `CT_SNAP` (default `4000,8000,12000,16000`).
+
+### 3. SENB (Three-Point Bending)
+
+```bash
+julia --project=. examples/three_point_bending.jl
+```
+
+Optional overrides: `TPB_CYCLES` (default `350`), `TPB_HFINE` (default `0.08`), `TPB_HSUP` (default `0.25`), `TPB_OUT` (default `results_3PB`), `TPB_SNAP` (default `50,150,250,350`).
+
+### 4. Perforated Plate (Force- and Displacement-Controlled)
+
+```bash
+julia --project=. examples/hole_plate.jl
+```
+
+Optional overrides: `HP_CASE` (`force`, `disp`, or `both`, default `both`), `HP_TARGET` (default `140` force / `400` disp), `HP_HFINE` (default `0.08`), `HP_AT` (default `100.0`), `HP_OUT` (default `results_hole_plate`).
+
+### Quick Coarse-Mesh Smoke Run Example (PowerShell)
+
+```powershell
+$env:SENT_CYCLES="5"; $env:SENT_HFINE="0.03"; $env:SENT_SNAP="5"
+julia --project=. examples/SENT.jl
+```
+
+---
+
+## Outputs
+
+Each benchmark writes to its `OUTPUT_DIR`:
+
+- `data.csv`: Cycle count `N`, total crack length `a` [mm], and crack extension `Δa` [mm].
+- `crack_growth.png`: Crack growth curve.
+- `damage_N*.png` (and `drive_N*.png` for `hole_plate.jl`): Phase-field damage and crack-driving energy contours.
+- `result_N*.vtu`: ParaView files containing `d`, `u`, `epspeq`, `psip`, `sigmaeq`, and `alpha_bar`.
+
+---
+
+## Implementation Notes
+
+- **Element order**: All four examples currently use first-order P1 Lagrangian triangles (`ReferenceFE(..., 1)`), with constant strain per cell and exact 6-point Gauss quadrature preserved for fatigue accumulation in `hole_plate.jl`.
+- **Plasticity normalization & energy split**: The code implements the physically consistent classical $J_2$ yield criterion ($F = \tilde{\sigma}_{\mathrm{eq}} - \kappa(\alpha_p)$, $\Delta\alpha_p = \Delta\gamma$) and 3D plane-strain Amor split ($K = \lambda + \frac{2}{3}G$ with $\varepsilon^e_{33} = -\varepsilon^p_{33}$).
+- **Cycle-jump**: `compact_tension.jl` and `hole_plate.jl` use fixed cycle-jump after 5 warm-up cycles (automatically truncated to land exactly on snapshot and target cycles). `SENT.jl` and `three_point_bending.jl` resolve every cycle explicitly.
