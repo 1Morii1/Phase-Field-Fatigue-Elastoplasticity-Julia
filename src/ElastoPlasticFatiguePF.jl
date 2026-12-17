@@ -7,12 +7,20 @@ using Gridap.TensorValues
 using Gridap.CellData
 using Gridap.FESpaces
 using Gridap.Algebra
+using Gridap.Arrays: array_cache, getindex!
 using GridapGmsh
 using LinearAlgebra
+using SparseArrays
 using Statistics
 using Printf
 using Plots
 using DelimitedFiles
+
+# Avoid OpenBLAS thread contention inside CHOLMOD sparse Cholesky supernodes
+function __init__()
+    BLAS.set_num_threads(1)
+end
+BLAS.set_num_threads(1)
 
 const ε = symmetric_gradient
 
@@ -33,7 +41,8 @@ export MaterialData, elastic_stiffness_2D,
        principal_strains_2D, update_history_variable,
        g_degradation,
        fatigue_degradation_threshold, fatigue_degradation_smooth,
-       solve_phase_field,
+       PhaseFieldCache, solve_phase_field,
+       EquilibriumNonConvergenceError, DisplacementCache, anderson_step!,
        compute_stress!, compute_effective_von_mises,
        solve_displacement, solve_equilibrium,
        project_to_fe_space, array_to_fe_field,

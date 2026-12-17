@@ -12,7 +12,8 @@ function plot_cell_scalar_png(
     dpi::Int = 120,
     cmap     = :jet,
     vmin::Union{Nothing,Float64} = nothing,
-    vmax::Union{Nothing,Float64} = nothing
+    vmax::Union{Nothing,Float64} = nothing,
+    nbins::Int = 64
 )
     vmin_use = isnothing(vmin) ? minimum(cell_values) : vmin
     vmax_use = isnothing(vmax) ? maximum(cell_values) : vmax
@@ -20,18 +21,30 @@ function plot_cell_scalar_png(
         vmax_use = vmin_use + 1e-12
     end
     grad = cgrad(cmap)
+    inv_span = 1.0 / (vmax_use - vmin_use)
+
+    bx = [Float64[] for _ in 1:nbins]
+    by = [Float64[] for _ in 1:nbins]
+    for i in eachindex(cell_coords)
+        verts = cell_coords[i]
+        val = isfinite(cell_values[i]) ? cell_values[i] : vmin_use
+        ξ = clamp((val - vmin_use) * inv_span, 0.0, 1.0)
+        b = clamp(floor(Int, ξ * nbins) + 1, 1, nbins)
+        xb = bx[b]; yb = by[b]
+        for v in verts
+            push!(xb, v[1]); push!(yb, v[2])
+        end
+        push!(xb, NaN); push!(yb, NaN)
+    end
 
     p = plot(aspect_ratio=:equal, size=(700, 700), dpi=dpi,
              xlabel="x (mm)", ylabel="y (mm)", title=title, legend=false)
 
-    for i in eachindex(cell_coords)
-        verts = cell_coords[i]
-        xs = [v[1] for v in verts]
-        ys = [v[2] for v in verts]
-        val = isfinite(cell_values[i]) ? cell_values[i] : vmin_use
-        ξ = clamp((val - vmin_use) / (vmax_use - vmin_use), 0.0, 1.0)
-        plot!(p, Shape(xs, ys),
-              fillcolor=grad[ξ], linecolor=:transparent,
+    for b in 1:nbins
+        isempty(bx[b]) && continue
+        c = grad[(b - 0.5) / nbins]
+        plot!(p, Shape(bx[b], by[b]),
+              fillcolor=c, linecolor=:transparent,
               linewidth=0.0, label="")
     end
 
@@ -48,17 +61,21 @@ function plot_mesh_png(model, out_file::String; title::String = "Mesh")
     try
         Ω = Triangulation(model)
         cell_coords = get_cell_coordinates(Ω)
-        p = plot(aspect_ratio=:equal, size=(700, 700), dpi=300,
-                 xlabel="x (mm)", ylabel="y (mm)", legend=false,
-                 title="$(title) ($(num_cells(Ω)) elements)")
+        xs = Float64[]; ys = Float64[]
         for i_cell in 1:num_cells(Ω)
             verts = cell_coords[i_cell]
-            xs = [v[1] for v in verts]
-            ys = [v[2] for v in verts]
-            plot!(p, Shape(xs, ys), fillcolor=:white,
-                  linecolor=:black, linewidth=0.3)
+            for v in verts
+                push!(xs, v[1]); push!(ys, v[2])
+            end
+            push!(xs, verts[1][1]); push!(ys, verts[1][2])
+            push!(xs, NaN); push!(ys, NaN)
         end
+        p = plot(xs, ys, aspect_ratio=:equal, size=(700, 700), dpi=300,
+                 xlabel="x (mm)", ylabel="y (mm)", legend=false,
+                 linecolor=:black, linewidth=0.3,
+                 title="$(title) ($(num_cells(Ω)) elements)")
         savefig(p, out_file)
+        closeall()
     catch e
         @warn "Mesh plotting failed: $e"
     end

@@ -16,7 +16,8 @@ using Gmsh: gmsh
 using Gridap, Gridap.Geometry, Gridap.TensorValues, Gridap.CellData
 using Gridap.FESpaces, Gridap.Algebra
 using Gridap.Geometry: get_node_coordinates, get_cell_coordinates
-using GridapGmsh, LinearAlgebra, Statistics, Printf
+using Gridap.Arrays: array_cache, getindex!
+using GridapGmsh, LinearAlgebra, SparseArrays, Statistics, Printf
 ENV["GKSwstype"] = "100"
 using Plots; gr(show=false)
 using DelimitedFiles
@@ -45,12 +46,12 @@ const f_max = 125.0; const f_min = -25.0
 const u_max_load = 0.018; const u_min_load = -0.006
 const cycle_jump = 10; const n_ramp_cycles = 5
 const tol_am = 1e-3; const max_am_iter = 20
-const max_picard = 250; const tol_picard = 1e-4
+const max_picard = 200; const tol_picard = 1e-4; const aa_depth = 5
 const quad_degree = 4
 const OUTPUT_BASE = get(ENV, "HP_OUT", "results_hole_plate")
 
 # ============================================================================
-# QP-level state (flat arrays for this benchmark)
+# QP-level state (flat arrays for this benchmark; 6-point fatigue preserved)
 # ============================================================================
 mutable struct HoleState
     εp11::Vector{Float64}; εp22::Vector{Float64}
@@ -244,23 +245,31 @@ function create_mesh(msh_file)
 end
 
 # ============================================================================
-# QP-level updates
+# QP-level updates (cached Gridap array access; exact 1x return mapping/P1 cell)
 # ============================================================================
 function update_plasticity!(st::HoleState, snap::PlasticSnapshot,
                             offsets, nqp_cell, uh, cpc)
     restore_plastic!(st, snap)
     ε_v = evaluate(ε(uh), cpc)
-    for ic in 1:length(ε_v)
-        for iq in 1:nqp_cell[ic]
-            gid = offsets[ic] + iq; eq = ε_v[ic][iq]
-            (ep11, ep22, ep12, ep33, epeq, ψp, ψe, σeq) =
-                rm_local(eq[1,1], eq[2,2], eq[1,2],
-                         st.εp11[gid], st.εp22[gid], st.εp12[gid],
-                         st.εp33[gid], st.εp_eq[gid])
+    cε  = array_cache(ε_v)
+    nc  = length(offsets)
+    for ic in 1:nc
+        eq   = getindex!(cε, ε_v, ic)[1]
+        o    = offsets[ic]
+        nqp  = nqp_cell[ic]
+        gid0 = o + 1
+        # P1 strain is constant per cell and effective-stress return mapping is d-independent
+        (ep11, ep22, ep12, ep33, epeq, ψp, ψe, σeq) =
+            rm_local(eq[1,1], eq[2,2], eq[1,2],
+                     st.εp11[gid0], st.εp22[gid0], st.εp12[gid0],
+                     st.εp33[gid0], st.εp_eq[gid0])
+        h_val = ψe + η_plastic * ψp
+        @inbounds for iq in 1:nqp
+            gid = o + iq
             st.εp11[gid] = ep11; st.εp22[gid] = ep22
             st.εp12[gid] = ep12; st.εp33[gid] = ep33; st.εp_eq[gid] = epeq
             st.ψe[gid] = ψe; st.ψp[gid] = ψp; st.σeq[gid] = σeq
-            st.HI[gid] = max(st.HI[gid], ψe + η_plastic*ψp)
+            st.HI[gid] = max(st.HI[gid], h_val)
         end
     end
     compute_σp!(st)
@@ -268,10 +277,14 @@ end
 
 function sync_fatigue_ref!(st::HoleState, offsets, nqp_cell, s_field, cpc)
     s_v = evaluate(s_field, cpc)
-    for ic in 1:length(s_v)
-        for iq in 1:nqp_cell[ic]
-            gid = offsets[ic] + iq
-            s_qp = s_v[ic] isa Number ? s_v[ic] : s_v[ic][iq]
+    cs  = array_cache(s_v)
+    for ic in eachindex(offsets)
+        s_cell = getindex!(cs, s_v, ic)
+        o   = offsets[ic]
+        nqp = nqp_cell[ic]
+        @inbounds for iq in 1:nqp
+            gid = o + iq
+            s_qp = s_cell isa Number ? s_cell : s_cell[iq]
             gs = g_degradation(clamp(Float64(s_qp), 0.0, 1.0), η_stab)
             st.ψd_old[gid] = gs * (st.ψe[gid] + η_plastic * st.ψp[gid])
         end
@@ -282,14 +295,18 @@ end
     accumulate_fatigue!(st, offsets, nqp_cell, s_field, cpc, Δα)
 
 Accumulate positive increments of instantaneous fatigue driving force
-α̃ = g(d)[ψ_e⁺ + β ψ_p] for one converged substep into Δα (Eq. 20).
+α̃ = g(d)[ψ_e⁺ + β ψ_p] independently at all 6 QPs per cell (Eq. 20).
 """
 function accumulate_fatigue!(st::HoleState, offsets, nqp_cell, s_field, cpc, Δα)
     s_v = evaluate(s_field, cpc)
-    for ic in 1:length(s_v)
-        for iq in 1:nqp_cell[ic]
-            gid = offsets[ic] + iq
-            s_qp = s_v[ic] isa Number ? s_v[ic] : s_v[ic][iq]
+    cs  = array_cache(s_v)
+    for ic in eachindex(offsets)
+        s_cell = getindex!(cs, s_v, ic)
+        o   = offsets[ic]
+        nqp = nqp_cell[ic]
+        @inbounds for iq in 1:nqp
+            gid = o + iq
+            s_qp = s_cell isa Number ? s_cell : s_cell[iq]
             gs = g_degradation(clamp(Float64(s_qp), 0.0, 1.0), η_stab)
             ψd = gs * (st.ψe[gid] + η_plastic * st.ψp[gid])
             Δα[gid] += max(0.0, ψd - st.ψd_old[gid])
@@ -299,86 +316,166 @@ function accumulate_fatigue!(st::HoleState, offsets, nqp_cell, s_field, cpc, Δ�
 end
 
 # ============================================================================
-# Solvers (QP-level with cached LU factorization & residual-checked Picard)
+# Solvers (CHOLMOD + exact-d cache + safeguarded Anderson Acceleration AA(5))
 # ============================================================================
 function solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st::HoleState, snap::PlasticSnapshot,
-                       offsets, nqp_cell, w_norm, s_field, load_term)
-    gs_cf = g_degradation.(s_field, η_stab)
+                       offsets, nqp_cell, w_norm, s_field, load_term,
+                       u_cache::DisplacementCache)
+    gs_cf   = g_degradation.(s_field, η_stab)
+    u_basis = get_trial_fe_basis(U)
+    v_basis = get_fe_basis(V)
     a(u, v) = ∫(gs_cf * (λ_lame*tr(ε(u))*tr(ε(v)) + 2μ_lame*(ε(u)⊙ε(v)))) * dΩ
-    A    = assemble_matrix(a, U, V)
-    F_lu = lu(A)
-    uh_D = FEFunction(U, zeros(num_free_dofs(U)))
 
-    function build_rhs()
-        σp_cf = qp_weighted_tensor_cellfield(st.σp11, st.σp12, st.σp22,
-                                             w_norm, offsets, nqp_cell, Ω)
-        if load_term === nothing
-            return assemble_vector(v -> ∫(gs_cf * (σp_cf ⊙ ε(v))) * dΩ - a(uh_D, v), V)
+    s_cur = get_free_dof_values(s_field)
+    assem = u_cache.assem
+    b_ext = u_cache.b_ext
+    b_p   = u_cache.b_p
+    b_new = u_cache.b_new
+    Au    = u_cache.Au
+
+    if u_cache.A !== nothing && length(u_cache.s_cached) == length(s_cur) && u_cache.s_cached == s_cur
+        A = u_cache.A
+        F = u_cache.F
+        u_cache.hits += 1
+    else
+        matdata = collect_cell_matrix(U, V, a(u_basis, v_basis))
+        if u_cache.A === nothing
+            u_cache.A = assemble_matrix(assem, matdata)
+            try
+                u_cache.F = cholesky(Symmetric(u_cache.A))
+                u_cache.use_cholesky = true
+            catch
+                u_cache.F = lu(u_cache.A)
+                u_cache.use_cholesky = false
+            end
         else
-            return assemble_vector(v -> ∫(gs_cf * (σp_cf ⊙ ε(v))) * dΩ + load_term(v) - a(uh_D, v), V)
+            assemble_matrix!(u_cache.A, assem, matdata)
+            if u_cache.use_cholesky
+                try
+                    cholesky!(u_cache.F, Symmetric(u_cache.A))
+                catch
+                    u_cache.F = lu(u_cache.A)
+                    u_cache.use_cholesky = false
+                end
+            else
+                u_cache.F = lu(u_cache.A)
+            end
+        end
+        if length(u_cache.s_cached) != length(s_cur)
+            resize!(u_cache.s_cached, length(s_cur))
+        end
+        copyto!(u_cache.s_cached, s_cur)
+        u_cache.factorizations += 1
+        A = u_cache.A
+        F = u_cache.F
+    end
+
+    # Precompute constant external traction + Dirichlet lifting once per solve
+    has_dirichlet_val = !all(iszero, get_dirichlet_dof_values(U))
+    if !has_dirichlet_val && load_term === nothing
+        fill!(b_ext, 0.0)
+    elseif !has_dirichlet_val
+        assemble_vector!(b_ext, assem, collect_cell_vector(V, load_term(v_basis)))
+    else
+        uh_D = FEFunction(U, zeros(num_free_dofs(U)))
+        lift = ∫((-1.0) * (gs_cf * (λ_lame*tr(ε(uh_D))*tr(ε(v_basis)) + 2μ_lame*(ε(uh_D)⊙ε(v_basis))))) * dΩ
+        if load_term === nothing
+            assemble_vector!(b_ext, assem, collect_cell_vector(V, lift))
+        else
+            assemble_vector!(b_ext, assem, collect_cell_vector(V, load_term(v_basis) + lift))
         end
     end
 
-    # Start Picard from step-initial plastic state
+    function assemble_total_rhs!(b_out)
+        has_plastic = any(>(0.0), st.εp_eq)
+        if has_plastic
+            σp_cf = qp_weighted_tensor_cellfield(st.σp11, st.σp12, st.σp22,
+                                                 w_norm, offsets, nqp_cell, Ω)
+            assemble_vector!(b_p, assem,
+                             collect_cell_vector(V, ∫(gs_cf * (σp_cf ⊙ ε(v_basis))) * dΩ))
+            @. b_out = b_p + b_ext
+        else
+            copyto!(b_out, b_ext)
+        end
+        return b_out
+    end
+
+    # Initial elastic/fixed-plastic predictor from step-start plastic state
     restore_plastic!(st, snap)
     compute_σp!(st)
-    b      = build_rhs()
-    u_free = copy(get_free_dof_values(uh))
-    uh_c   = uh
-    converged = false
-    rel_res   = Inf
-    u_change  = Inf
+    assemble_total_rhs!(b_new)
+    u_free = F \ b_new
+    uh_c   = FEFunction(U, u_free)
 
-    for _ in 1:max_picard
-        u_old  = u_free
-        u_free = F_lu \ b
-        uh_c   = FEFunction(U, u_free)
+    ΔU = Vector{Vector{Float64}}()
+    ΔR = Vector{Vector{Float64}}()
+    u_prev_aa = nothing
+    r_prev_aa = nothing
+
+    converged    = false
+    rel_res      = Inf
+    rel_res_best = Inf
+    u_change     = Inf
+    iters_used   = 0
+
+    for it in 1:max_picard
+        iters_used = it
 
         update_plasticity!(st, snap, offsets, nqp_cell, uh_c, cpc)
-        b_new = build_rhs()
+        assemble_total_rhs!(b_new)
 
-        Au = A * u_free
-        denom_r  = max(norm(b_new), norm(Au), 1e-12)
-        rel_res  = norm(Au - b_new) / denom_r
-        u_change = norm(u_free - u_old) / (norm(u_free) + 1e-12)
-        b = b_new
+        mul!(Au, A, u_free)
+        denom_r = max(norm(b_new), norm(Au), 1e-12)
+        rel_res = norm(Au .- b_new) / denom_r
 
-        if rel_res < tol_picard && (rel_res < 1e-12 || u_change < tol_picard)
+        if rel_res < tol_picard && (it == 1 || rel_res < 1e-12 || u_change < tol_picard)
             converged = true
             break
         end
+
+        g_u = F \ b_new
+        r_u = g_u .- u_free
+
+        if aa_depth > 0 && it > 2 && rel_res > 10.0 * rel_res_best
+            empty!(ΔU); empty!(ΔR)
+            u_prev_aa = nothing
+            r_prev_aa = nothing
+            u_next = g_u
+        else
+            u_next = anderson_step!(ΔU, ΔR, u_free, g_u, r_u, u_prev_aa, r_prev_aa, aa_depth)
+            u_prev_aa = u_free
+            r_prev_aa = r_u
+        end
+        if rel_res < rel_res_best
+            rel_res_best = rel_res
+        end
+
+        u_change = norm(u_next .- u_free) / (norm(u_next) + 1e-12)
+        u_free   = u_next
+        uh_c     = FEFunction(U, u_free)
     end
 
     if !converged
-        @warn "solve_u_hole! Picard did not converge in $(max_picard) iterations (rel_res=$(rel_res), u_change=$(u_change))"
+        restore_plastic!(st, snap)
+        compute_σp!(st)
+        throw(EquilibriumNonConvergenceError(rel_res, u_change, iters_used))
     end
     return uh_c
 end
 
 function solve_s_hole!(sh_min, V_s, S_s, dΩ, Ω, st::HoleState,
-                       offsets, nqp_cell, w_norm)
-    HI_cf = qp_weighted_scalar_cellfield(st.HI, w_norm, offsets, nqp_cell, Ω)
-    # Evaluate nonlinear fatigue degradation pointwise at QPs before quadrature-weighted averaging
-    f_qp  = [fatigue_degradation_threshold(st.α_bar[i], α_T) for i in 1:st.nqp]
-    f_cf  = qp_weighted_scalar_cellfield(f_qp, w_norm, offsets, nqp_cell, Ω)
+                       offsets, nqp_cell, w_norm, s_cache::PhaseFieldCache)
+    HI_cell = qp_weighted_cell_vals(st.HI, w_norm, offsets, nqp_cell)
+    # Pointwise nonlinear fatigue degradation at all 6 QPs, then quadrature-weighted cell average
+    f_qp    = [fatigue_degradation_threshold(st.α_bar[i], α_T) for i in 1:st.nqp]
+    f_cell  = qp_weighted_cell_vals(f_qp, w_norm, offsets, nqp_cell)
 
-    a_s(s, δs) = ∫((2.0*HI_cf + f_cf*Gc_val/l_0)*s*δs + (f_cf*Gc_val*l_0)*(∇(s)⋅∇(δs))) * dΩ
-    l_s(δs)    = ∫(2.0*HI_cf*δs) * dΩ
-    op = AffineFEOperator(a_s, l_s, S_s, V_s)
-    sh_new = solve(op)
-
-    sv = copy(get_free_dof_values(sh_new))
-    sv_lb = get_free_dof_values(sh_min)
-    n_bad = 0
-    @inbounds for i in eachindex(sv)
-        if !isfinite(sv[i])
-            n_bad += 1
-        else
-            sv[i] = clamp(max(sv[i], sv_lb[i]), 0.0, 1.0)
-        end
-    end
-    n_bad > 0 && error("solve_s_hole! encountered $(n_bad) NaN/Inf DOFs")
-    return FEFunction(S_s, sv)
+    HI_cf = CellData.CellField(HI_cell, Ω)
+    f_cf  = CellData.CellField(f_cell, Ω)
+    return solve_phase_field(sh_min, HI_cf, nothing, V_s, S_s, dΩ;
+                             Gc=Gc_val, l0=l_0, αT=α_T,
+                             cache=s_cache, H_key=HI_cell, f_key=f_cell,
+                             f_field=f_cf)
 end
 
 function next_cycle_jump(cur::Int, N_target::Int, base_jump::Int, snap_targets)
@@ -443,6 +540,9 @@ function run_simulation(case_name, is_force, N_target)
     end
     uh = FEFunction(U0, zeros(num_free_dofs(U0)))
 
+    u_cache = DisplacementCache(U0, V)
+    s_cache = PhaseFieldCache(S_s, V_s)
+
     lmin = is_force ? f_min : u_min_load
     lmax = is_force ? f_max : u_max_load
     snap_targets = is_force ? (20, 80, 140) : (20, 210, 400)
@@ -452,6 +552,44 @@ function run_simulation(case_name, is_force, N_target)
     seg2 = range(lmax, lmin, length=2*n_steps_quarter + 1)[2:end]
     seg3 = range(lmin, 0.0,  length=n_steps_quarter + 1)[2:end]
     cycle_loads = vcat(collect(seg1), collect(seg2), collect(seg3))
+
+    function advance_substep!(lv_from::Float64, lv_to::Float64, Δα_cycle::Vector{Float64},
+                              depth::Int = 0)
+        U = U_builder(lv_to)
+        step_snap     = snapshot_plastic(st)
+        ψd_old_snap   = copy(st.ψd_old)
+        sh_step_start = sh
+        uh_step_start = uh
+
+        try
+            for _ in 1:max_am_iter
+                sv_old = copy(get_free_dof_values(sh))
+                uh = solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st, step_snap,
+                                   offsets, nqp_cell, w_norm, sh, load_term(lv_to), u_cache)
+                sh_new = solve_s_hole!(sh_step_start, V_s, S_s, dΩ, Ω, st,
+                                       offsets, nqp_cell, w_norm, s_cache)
+                am_err = norm(get_free_dof_values(sh_new) - sv_old) /
+                         (norm(get_free_dof_values(sh_new)) + 1e-14)
+                sh = sh_new
+                am_err < tol_am && break
+            end
+            accumulate_fatigue!(st, offsets, nqp_cell, sh, cpc, Δα_cycle)
+        catch e
+            if e isa EquilibriumNonConvergenceError && depth < 4
+                @warn "Hole plate ($(case_name)) substep ($(lv_from) -> $(lv_to)) did not converge; bisecting (depth=$(depth + 1))"
+                restore_plastic!(st, step_snap)
+                compute_σp!(st)
+                copyto!(st.ψd_old, ψd_old_snap)
+                sh = sh_step_start
+                uh = uh_step_start
+                lv_mid = 0.5 * (lv_from + lv_to)
+                advance_substep!(lv_from, lv_mid, Δα_cycle, depth + 1)
+                advance_substep!(lv_mid, lv_to, Δα_cycle, depth + 1)
+            else
+                rethrow(e)
+            end
+        end
+    end
 
     cycle_hist = Int[]; a_hist = Float64[]; da_hist = Float64[]
     N_phys = 0
@@ -463,36 +601,22 @@ function run_simulation(case_name, is_force, N_target)
         Δα_cycle = zeros(total_nqp)
         t0 = time()
 
+        lv_last = 0.0
         for lv in cycle_loads
-            U = U_builder(lv)
-            step_snap = snapshot_plastic(st)
-            sh_step_start = sh
-
-            # ---- Coupled AM (staggered) loop with step-start rollback ----
-            for _ in 1:max_am_iter
-                sv_old = copy(get_free_dof_values(sh))
-                uh = solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st, step_snap,
-                                   offsets, nqp_cell, w_norm, sh, load_term(lv))
-                sh_new = solve_s_hole!(sh_step_start, V_s, S_s, dΩ, Ω, st,
-                                       offsets, nqp_cell, w_norm)
-                am_err = norm(get_free_dof_values(sh_new) - sv_old) /
-                         (norm(get_free_dof_values(sh_new)) + 1e-14)
-                sh = sh_new
-                am_err < tol_am && break
-            end
-            accumulate_fatigue!(st, offsets, nqp_cell, sh, cpc, Δα_cycle)
+            advance_substep!(lv_last, lv, Δα_cycle)
+            lv_last = lv
         end
 
         st.α_bar .+= njump .* Δα_cycle
         N_phys += njump
 
         # Re-solve phase field after cycle-jump extrapolation
-        sh = solve_s_hole!(sh, V_s, S_s, dΩ, Ω, st, offsets, nqp_cell, w_norm)
+        sh = solve_s_hole!(sh, V_s, S_s, dΩ, Ω, st, offsets, nqp_cell, w_norm, s_cache)
 
         # Synchronize displacement & fatigue reference at lv = 0.0 with post-jump sh
         post_snap = snapshot_plastic(st)
         uh = solve_u_hole!(uh, V, U_builder(0.0), dΩ, Ω, cpc, st, post_snap,
-                           offsets, nqp_cell, w_norm, sh, load_term(0.0))
+                           offsets, nqp_cell, w_norm, sh, load_term(0.0), u_cache)
         sync_fatigue_ref!(st, offsets, nqp_cell, sh, cpc)
 
         x_tip = track_crack_tip_x(sh, Ω, R_hole, 0.0, l_0; tol=0.5)
@@ -505,7 +629,8 @@ function run_simulation(case_name, is_force, N_target)
 
         if N_phys in snap_targets
             s_at = evaluate(sh, cpc_snap)
-            s_cell = [mean(clamp.(Float64.(s_at[i]), 0.0, 1.0)) for i in 1:num_cells(Ω)]
+            cs = array_cache(s_at)
+            s_cell = [mean(clamp.(Float64.(getindex!(cs, s_at, i)), 0.0, 1.0)) for i in 1:num_cells(Ω)]
             plot_cell_scalar_png(cell_coords, s_cell;
                 title="Perforated plate ($(case_name)) | N=$(N_phys)",
                 out_file=joinpath(outdir, "damage_N$(lpad(N_phys,4,'0')).png"),

@@ -1,12 +1,154 @@
-# Displacement solver with Picard iteration for elastoplastic equilibrium.
+# Displacement solver with CHOLMOD factorization reuse and safeguarded
+# Anderson-accelerated Picard iteration for elastoplastic equilibrium (Eq. 24).
+
+struct EquilibriumNonConvergenceError <: Exception
+    rel_res::Float64
+    u_change::Float64
+    iters::Int
+end
+
+function Base.showerror(io::IO, e::EquilibriumNonConvergenceError)
+    print(io, "Equilibrium solver did not converge in $(e.iters) iterations " *
+              "(rel_res=$(e.rel_res), u_change=$(e.u_change))")
+end
+
+# ---- Reusable CHOLMOD + CSC + exact-d cache for displacement solves ----
+
+mutable struct DisplacementCache
+    assem::Any
+    A::Union{Nothing, SparseMatrixCSC{Float64,Int}}
+    F::Any
+    use_cholesky::Bool
+    b_ext::Vector{Float64}
+    b_p::Vector{Float64}
+    b_new::Vector{Float64}
+    Au::Vector{Float64}
+    s_cached::Vector{Float64}
+    hits::Int
+    factorizations::Int
+end
+
+function DisplacementCache(U_u, V_u)
+    assem = SparseMatrixAssembler(U_u, V_u)
+    ndofs = num_free_dofs(V_u)
+    return DisplacementCache(
+        assem, nothing, nothing, true,
+        zeros(Float64, ndofs), zeros(Float64, ndofs),
+        zeros(Float64, ndofs), zeros(Float64, ndofs),
+        Float64[], 0, 0
+    )
+end
+
+function _factorize_u_spd!(cache_F, A::SparseMatrixCSC{Float64,Int}, use_cholesky::Bool)
+    if use_cholesky
+        try
+            if cache_F === nothing
+                return cholesky(Symmetric(A)), true
+            else
+                cholesky!(cache_F, Symmetric(A))
+                return cache_F, true
+            end
+        catch e
+            @warn "Displacement CHOLMOD Cholesky failed ($(typeof(e))); falling back to LU"
+            return lu(A), false
+        end
+    else
+        return lu(A), false
+    end
+end
+
+# ---- Safeguarded Anderson Acceleration AA(m) ----
+
+"""
+    anderson_step!(ΔU, ΔR, u_cur, g_cur, r_cur, u_prev, r_prev, m) -> Vector{Float64}
+
+Compute one safeguarded Anderson Acceleration step for fixed-point iteration
+`u_{k+1} = g(u_k)` with residual `r_k = g(u_k) - u_k`. Uses SVD rank truncation
+and coefficient norm safeguarding; falls back to pure Picard `g_cur` if the
+least-squares system is ill-conditioned.
+"""
+function anderson_step!(
+    ΔU::Vector{Vector{Float64}},
+    ΔR::Vector{Vector{Float64}},
+    u_cur::Vector{Float64},
+    g_cur::Vector{Float64},
+    r_cur::Vector{Float64},
+    u_prev::Union{Nothing, Vector{Float64}},
+    r_prev::Union{Nothing, Vector{Float64}},
+    m::Int
+)
+    if m <= 0 || u_prev === nothing || r_prev === nothing
+        return copy(g_cur)
+    end
+
+    du = u_cur .- u_prev
+    dr = r_cur .- r_prev
+    if norm(dr) <= 1e-15 * max(norm(r_cur), 1.0)
+        return copy(g_cur)
+    end
+
+    push!(ΔU, du)
+    push!(ΔR, dr)
+    if length(ΔR) > m
+        popfirst!(ΔU)
+        popfirst!(ΔR)
+    end
+
+    mk = length(ΔR)
+    n  = length(r_cur)
+    Rmat = Matrix{Float64}(undef, n, mk)
+    @inbounds for j in 1:mk
+        Rmat[:, j] .= ΔR[j]
+    end
+
+    # Rank-truncated SVD least squares: min_γ ||Rmat * γ - r_cur||_2
+    F_svd = svd(Rmat)
+    smax = isempty(F_svd.S) ? 0.0 : F_svd.S[1]
+    if smax <= 1e-14
+        empty!(ΔU); empty!(ΔR)
+        return copy(g_cur)
+    end
+    tol_s = 1e-10 * smax
+    Ut_r  = F_svd.U' * r_cur
+    y     = zeros(Float64, length(F_svd.S))
+    @inbounds for j in eachindex(F_svd.S)
+        if F_svd.S[j] > tol_s
+            y[j] = Ut_r[j] / F_svd.S[j]
+        end
+    end
+    γ = F_svd.Vt' * y
+
+    if !all(isfinite, γ) || norm(γ) > 1e4
+        empty!(ΔU); empty!(ΔR)
+        return copy(g_cur)
+    end
+
+    u_next = copy(g_cur)
+    @inbounds for j in 1:mk
+        cj = γ[j]
+        duj = ΔU[j]
+        drj = ΔR[j]
+        for i in 1:n
+            u_next[i] -= cj * (duj[i] + drj[i])
+        end
+    end
+
+    if !all(isfinite, u_next)
+        empty!(ΔU); empty!(ΔR)
+        return copy(g_cur)
+    end
+    return u_next
+end
+
+# ---- Constitutive evaluation (cached Gridap array access) ----
 
 """
     compute_stress!(uh, sh, plastic_states, mat, η_stab, Ω, cell_points,
                     update_state) -> Vector{SymTensorValue{2}}
 
-Evaluate the constitutive response per cell (strain is constant on P1 triangles;
-phase field is averaged over the cell's quadrature points, which equals the
-exact centroid value for symmetric rules on P1 elements).
+Evaluate the constitutive response per cell using cached Gridap array access.
+Strain is constant on P1 triangles; phase field is averaged over the cell's
+quadrature points (exact centroid value for symmetric rules on P1 elements).
 """
 function compute_stress!(
     uh, sh,
@@ -16,16 +158,17 @@ function compute_stress!(
     Ω, cell_points,
     update_state::Bool
 )
-    εh = ε(uh)
-    ε_at_qp = evaluate(εh, cell_points)
+    ε_at_qp = evaluate(ε(uh), cell_points)
     s_at_qp = evaluate(sh, cell_points)
+    cε = array_cache(ε_at_qp)
+    cs = array_cache(s_at_qp)
 
     n_cells  = num_cells(Ω)
     σ_values = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
 
     for i in 1:n_cells
-        ε_cell = ε_at_qp[i][1]
-        s_qps  = s_at_qp[i]
+        ε_cell = getindex!(cε, ε_at_qp, i)[1]
+        s_qps  = getindex!(cs, s_at_qp, i)
         s_mean = 0.0
         nqp    = length(s_qps)
         @inbounds for q in 1:nqp
@@ -52,24 +195,37 @@ function compute_effective_von_mises(
     Ω, cell_points
 )
     ε_at_qp = evaluate(ε(uh), cell_points)
+    cε = array_cache(ε_at_qp)
     n_cells = num_cells(Ω)
     σ_eq    = Vector{Float64}(undef, n_cells)
     for i in 1:n_cells
-        σ_eq[i] = effective_von_mises(ε_at_qp[i][1], plastic_states[i], mat)
+        ε_cell = getindex!(cε, ε_at_qp, i)[1]
+        σ_eq[i] = effective_von_mises(ε_cell, plastic_states[i], mat)
     end
     return σ_eq
 end
 
+# ---- Equilibrium solver ----
+
 """
     solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh_prev, cell_points,
-                      mat, C_tensor, η_stab; max_picard=50, picard_tol=1e-4,
-                      extra_load=nothing, strict=false) -> FEFunction
+                      mat, C_tensor, η_stab; max_picard=100, picard_tol=1e-4,
+                      extra_load=nothing, strict=true, aa_depth=5,
+                      cache=nothing) -> FEFunction
 
-Picard iteration for the elastoplastic equilibrium problem (Eq. 24) at a fixed
-load level and phase field `sh`. The stiffness matrix is assembled and
-LU-factorized once per call; convergence requires the discrete equilibrium
-residual `‖A u - b(εp_new)‖ / max(‖b‖, ‖A u‖)` to fall below `picard_tol`
-after updating the plastic state.
+Solve the elastoplastic equilibrium problem (Eq. 24) at a fixed load level and
+phase field `sh` via CHOLMOD sparse Cholesky + safeguarded Anderson-accelerated
+Picard iteration.
+
+- When `cache::DisplacementCache` is supplied and `sh` is bit-identical to the
+  cached solve, the stiffness matrix `A` and its Cholesky factor `F` are reused
+  directly with zero assembly or factorization cost.
+- `b_ext` (external tractions + Dirichlet lifting) is assembled once per call.
+- Convergence requires the discrete equilibrium residual
+  `‖A u - b(εp_new)‖ / max(‖b‖, ‖A u‖)` to drop below `picard_tol` after
+  updating the plastic state.
+- When `strict=true` (default), non-convergence throws
+  `EquilibriumNonConvergenceError` without mutating `plastic_states`.
 """
 function solve_equilibrium(
     sh, plastic_states,
@@ -79,10 +235,12 @@ function solve_equilibrium(
     mat::MaterialData,
     C_tensor,
     η_stab::Float64;
-    max_picard::Int = 50,
+    max_picard::Int = 100,
     picard_tol::Float64 = 1e-4,
     extra_load = nothing,
-    strict::Bool = false
+    strict::Bool = true,
+    aa_depth::Int = 5,
+    cache::Union{Nothing, DisplacementCache} = nothing
 )
     g_s(s) = (1.0 - s)^2 + η_stab
     g_cf   = g_s ∘ sh
@@ -91,66 +249,159 @@ function solve_equilibrium(
     plastic_start = [copy_plastic_state(ps) for ps in plastic_states]
     plastic_work  = [copy_plastic_state(ps) for ps in plastic_states]
 
+    u_basis = get_trial_fe_basis(U_u)
+    v_basis = get_fe_basis(V_u)
     a(u, v) = ∫(g_cf * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
-    A    = assemble_matrix(a, U_u, V_u)
-    F_lu = lu(A)
-    uh_D = FEFunction(U_u, zeros(num_free_dofs(U_u)))
+
+    s_cur = get_free_dof_values(sh)
+    local A::SparseMatrixCSC{Float64,Int}
+    local F
+    local assem
+    local b_ext::Vector{Float64}
+    local b_p::Vector{Float64}
+    local b_new::Vector{Float64}
+    local Au::Vector{Float64}
+
+    if cache !== nothing
+        assem = cache.assem
+        b_ext = cache.b_ext
+        b_p   = cache.b_p
+        b_new = cache.b_new
+        Au    = cache.Au
+        if cache.A !== nothing && length(cache.s_cached) == length(s_cur) && cache.s_cached == s_cur
+            A = cache.A
+            F = cache.F
+            cache.hits += 1
+        else
+            matdata = collect_cell_matrix(U_u, V_u, a(u_basis, v_basis))
+            if cache.A === nothing
+                cache.A = assemble_matrix(assem, matdata)
+                cache.F, cache.use_cholesky = _factorize_u_spd!(nothing, cache.A, true)
+            else
+                assemble_matrix!(cache.A, assem, matdata)
+                cache.F, cache.use_cholesky = _factorize_u_spd!(cache.F, cache.A, cache.use_cholesky)
+            end
+            if length(cache.s_cached) != length(s_cur)
+                resize!(cache.s_cached, length(s_cur))
+            end
+            copyto!(cache.s_cached, s_cur)
+            cache.factorizations += 1
+            A = cache.A
+            F = cache.F
+        end
+    else
+        assem = SparseMatrixAssembler(U_u, V_u)
+        ndofs = num_free_dofs(V_u)
+        b_ext = zeros(Float64, ndofs)
+        b_p   = zeros(Float64, ndofs)
+        b_new = zeros(Float64, ndofs)
+        Au    = zeros(Float64, ndofs)
+        A = assemble_matrix(assem, collect_cell_matrix(U_u, V_u, a(u_basis, v_basis)))
+        F, _ = _factorize_u_spd!(nothing, A, true)
+    end
+
+    # Precompute constant external + Dirichlet lifting RHS once per solve
+    has_dirichlet_val = !all(iszero, get_dirichlet_dof_values(U_u))
+    if !has_dirichlet_val && extra_load === nothing
+        fill!(b_ext, 0.0)
+    elseif !has_dirichlet_val
+        assemble_vector!(b_ext, assem, collect_cell_vector(V_u, extra_load(v_basis)))
+    else
+        uh_D = FEFunction(U_u, zeros(num_free_dofs(U_u)))
+        lift = ∫((-1.0) * (g_cf * ((C_tensor ⊙ ε(uh_D)) ⊙ ε(v_basis)))) * dΩ
+        if extra_load === nothing
+            assemble_vector!(b_ext, assem, collect_cell_vector(V_u, lift))
+        else
+            assemble_vector!(b_ext, assem, collect_cell_vector(V_u, extra_load(v_basis) + lift))
+        end
+    end
 
     σp_vals = Vector{SymTensorValue{2,Float64,3}}(undef, n_cells)
-    function fill_σp!(vals, pstates)
+    function assemble_total_rhs!(b_out, pstates)
+        has_plastic = false
         @inbounds for i in 1:n_cells
+            if pstates[i].εp_eq > 0.0
+                has_plastic = true
+            end
             σp_in   = C_tensor ⊙ pstates[i].εp
             add     = mat.λ * pstates[i].εp33
-            vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
+            σp_vals[i] = σp_in + SymTensorValue{2,Float64}(add, 0.0, add)
         end
-        return vals
-    end
-
-    function build_rhs(vals)
-        σp_field = CellField(vals, Ω)
-        if extra_load === nothing
-            return assemble_vector(v -> ∫(g_cf * σp_field ⊙ ε(v)) * dΩ - a(uh_D, v), V_u)
+        if has_plastic
+            σp_field = CellField(σp_vals, Ω)
+            assemble_vector!(b_p, assem,
+                             collect_cell_vector(V_u, ∫(g_cf * (σp_field ⊙ ε(v_basis))) * dΩ))
+            @. b_out = b_p + b_ext
         else
-            return assemble_vector(v -> ∫(g_cf * σp_field ⊙ ε(v)) * dΩ + extra_load(v) - a(uh_D, v), V_u)
+            copyto!(b_out, b_ext)
         end
+        return b_out
     end
 
-    fill_σp!(σp_vals, plastic_work)
-    b      = build_rhs(σp_vals)
-    u_free = copy(get_free_dof_values(uh_prev))
-    uh     = uh_prev
+    # Initial elastic/fixed-plastic predictor
+    assemble_total_rhs!(b_new, plastic_work)
+    u_free = F \ b_new
+    uh     = FEFunction(U_u, u_free)
 
-    converged = false
-    rel_res   = Inf
-    u_change  = Inf
+    ΔU = Vector{Vector{Float64}}()
+    ΔR = Vector{Vector{Float64}}()
+    u_prev_aa = nothing
+    r_prev_aa = nothing
 
-    for _ in 1:max_picard
-        u_old  = u_free
-        u_free = F_lu \ b
-        uh     = FEFunction(U_u, u_free)
+    converged    = false
+    rel_res      = Inf
+    rel_res_best = Inf
+    u_change     = Inf
+    iters_used   = 0
+
+    for it in 1:max_picard
+        iters_used = it
 
         copy_plastic_states!(plastic_work, plastic_start)
         compute_stress!(uh, sh, plastic_work, mat, η_stab,
                         Ω, cell_points, true)
+        assemble_total_rhs!(b_new, plastic_work)
 
-        fill_σp!(σp_vals, plastic_work)
-        b_new = build_rhs(σp_vals)
+        mul!(Au, A, u_free)
+        denom_r = max(norm(b_new), norm(Au), 1e-12)
+        rel_res = norm(Au .- b_new) / denom_r
 
-        Au = A * u_free
-        denom_r  = max(norm(b_new), norm(Au), 1e-12)
-        rel_res  = norm(Au - b_new) / denom_r
-        u_change = norm(u_free - u_old) / (norm(u_free) + 1e-12)
-        b = b_new
-
-        if rel_res < picard_tol && (rel_res < 1e-12 || u_change < picard_tol)
+        if rel_res < picard_tol && (it == 1 || rel_res < 1e-12 || u_change < picard_tol)
             converged = true
             break
         end
+
+        # Fixed-point map g(u) = F \ b(p(u))
+        g_u = F \ b_new
+        r_u = g_u .- u_free
+
+        # Safeguard against Anderson overshoot: restart history if residual grew sharply
+        if aa_depth > 0 && it > 2 && rel_res > 10.0 * rel_res_best
+            empty!(ΔU); empty!(ΔR)
+            u_prev_aa = nothing
+            r_prev_aa = nothing
+            u_next = g_u
+        else
+            u_next = anderson_step!(ΔU, ΔR, u_free, g_u, r_u, u_prev_aa, r_prev_aa, aa_depth)
+            u_prev_aa = u_free
+            r_prev_aa = r_u
+        end
+        if rel_res < rel_res_best
+            rel_res_best = rel_res
+        end
+
+        u_change = norm(u_next .- u_free) / (norm(u_next) + 1e-12)
+        u_free   = u_next
+        uh       = FEFunction(U_u, u_free)
     end
 
     if !converged
-        msg = "solve_equilibrium Picard did not converge in $(max_picard) iterations (rel_res=$(rel_res), u_change=$(u_change))"
-        strict ? error(msg) : @warn msg
+        err = EquilibriumNonConvergenceError(rel_res, u_change, iters_used)
+        if strict
+            throw(err)
+        else
+            @warn sprint(showerror, err)
+        end
     end
 
     copy_plastic_states!(plastic_states, plastic_work)
@@ -160,10 +411,10 @@ end
 """
     solve_displacement(sh, plastic_states, u_val, V_u, U_u, dΩ, Ω,
                        uh_prev, u_prev, cell_points, mat, C_tensor,
-                       η_stab, u_max; max_picard=50, picard_tol=1e-4) -> FEFunction
+                       η_stab, u_max; max_picard=100, picard_tol=1e-4,
+                       strict=true, aa_depth=5, cache=nothing) -> FEFunction
 
 Single-step elastoplastic equilibrium solve for the prescribed `U_u`.
-(Load-path discretization is handled explicitly by the caller.)
 """
 function solve_displacement(
     sh, plastic_states,
@@ -174,10 +425,14 @@ function solve_displacement(
     C_tensor,
     η_stab::Float64,
     u_max::Float64;
-    max_picard::Int = 50,
-    picard_tol::Float64 = 1e-4
+    max_picard::Int = 100,
+    picard_tol::Float64 = 1e-4,
+    strict::Bool = true,
+    aa_depth::Int = 5,
+    cache::Union{Nothing, DisplacementCache} = nothing
 )
     return solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh_prev,
                              cell_points, mat, C_tensor, η_stab;
-                             max_picard=max_picard, picard_tol=picard_tol)
+                             max_picard=max_picard, picard_tol=picard_tol,
+                             strict=strict, aa_depth=aa_depth, cache=cache)
 end
