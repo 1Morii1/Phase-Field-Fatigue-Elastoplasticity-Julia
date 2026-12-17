@@ -7,6 +7,7 @@ results_*/
 *.png
 *.csv
 *.log
+*.pdf
 
 # IDE / OS
 .vscode/
