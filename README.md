@@ -125,3 +125,32 @@ Each benchmark writes to its `OUTPUT_DIR`:
 - **Element order**: All four examples currently use first-order P1 Lagrangian triangles (`ReferenceFE(..., 1)`), with constant strain per cell and exact 6-point Gauss quadrature preserved for fatigue accumulation in `hole_plate.jl`.
 - **Plasticity normalization & energy split**: The code implements the physically consistent classical $J_2$ yield criterion ($F = \tilde{\sigma}_{\mathrm{eq}} - \kappa(\alpha_p)$, $\Delta\alpha_p = \Delta\gamma$) and 3D plane-strain Amor split ($K = \lambda + \frac{2}{3}G$ with $\varepsilon^e_{33} = -\varepsilon^p_{33}$).
 - **Cycle-jump**: `compact_tension.jl` and `hole_plate.jl` use fixed cycle-jump after 5 warm-up cycles (automatically truncated to land exactly on snapshot and target cycles). `SENT.jl` and `three_point_bending.jl` resolve every cycle explicitly.
+
+---
+
+## Citation
+
+If you use this code or the underlying formulation in academic work, please cite the original paper:
+
+```bibtex
+@article{zhang2026phasefield,
+  title   = {Phase-field modeling of fatigue crack growth coupled with elastoplasticity: An open-source Julia implementation},
+  author  = {Zhang, Peng and Tang, Keke and Tu, Shan-Tung},
+  journal = {Theoretical and Applied Fracture Mechanics},
+  volume  = {145},
+  pages   = {105683},
+  year    = {2026},
+  doi     = {10.1016/j.tafmec.2026.105683}
+}
+```
+
+---
+
+## Copyright & Open-Source License
+
+- **Upstream Repository**: Adapted and modified from [FCMzp05/Phase-Field-Modeling-of-Fatigue-Crack-Growth-Coupled-with-Elastoplasticity](https://github.com/FCMzp05/Phase-Field-Modeling-of-Fatigue-Crack-Growth-Coupled-with-Elastoplasticity) (originally released under the MIT License).
+- **Original Copyright**: Copyright © 2025 Peng Zhang, Keke Tang.
+- **Modifications Copyright**: Copyright © 2026 1Morii1 (solver convergence fixes, Gmsh boundary endpoint tagging, staggered rollback, CHOLMOD/Anderson acceleration, and benchmark cleanup).
+- **License**: This repository is distributed under the **MIT License**. See [LICENSE](LICENSE) for the full license text.
+- **Paper Copyright Notice**: The published journal article PDF is copyrighted by Elsevier Ltd. and is intentionally excluded from this public repository; please access it via the official DOI link above.
+- **Third-Party Packages**: Built on open-source Julia packages including [Gridap.jl](https://github.com/gridap/Gridap.jl), [GridapGmsh.jl](https://github.com/gridap/GridapGmsh.jl), [Gmsh.jl](https://github.com/JuliaFEM/Gmsh.jl), [Plots.jl](https://github.com/JuliaPlots/Plots.jl), and [WriteVTK.jl](https://github.com/JuliaIO/WriteVTK.jl), each governed by its respective license.
