@@ -24,8 +24,7 @@ ENV["GKSwstype"] = "100"
 using Plots; gr(show=false)
 using DelimitedFiles
 
-include(joinpath(@__DIR__, "..", "src", "ElastoPlasticFatiguePF.jl"))
-using .ElastoPlasticFatiguePF
+using ElastoPlasticFatiguePF
 
 # ============================================================================
 # Parameters (Section 4.3, Table 4)
@@ -208,8 +207,7 @@ function run_simulation()
     println("  Nodes: $(num_vertices(model)), Elements: $(n_cells)")
     flush(stdout)
 
-    plastic_states     = [PlasticStateData() for _ in 1:n_cells]
-    plastic_step_start = [PlasticStateData() for _ in 1:n_cells]
+    plastic_states = [PlasticStateData() for _ in 1:n_cells]
     H_arr   = zeros(Float64, n_cells)
     H_trial = zeros(Float64, n_cells)
     ᾱ_acc   = zeros(Float64, n_cells)
@@ -242,13 +240,12 @@ function run_simulation()
             ψ_out[i] = ψe + η_plastic * ψp
 
             s_qps  = getindex!(cs, s_qp, i)
-            s_mean = 0.0
+            g_mean = 0.0
             nqp    = length(s_qps)
             @inbounds for q in 1:nqp
-                s_mean += clamp(Float64(s_qps[q]), 0.0, 1.0)
+                g_mean += g_degradation(clamp(Float64(s_qps[q]), 0.0, 1.0), η_stab)
             end
-            s_cell = s_mean / max(nqp, 1)
-            gs = (1.0 - s_cell)^2 + η_stab
+            gs = g_mean / max(nqp, 1)
             α_out[i] = gs * ψ_out[i]
         end
     end
@@ -270,13 +267,27 @@ function run_simulation()
     function advance_substep!(f_from::Float64, f_to::Float64, Δα_cycle::Vector{Float64},
                               f_field_cycle, depth::Int = 0)
         extra = extra_for(f_to)
-        copy_plastic_states!(plastic_step_start, plastic_states)
+        step_plastic  = [copy_plastic_state(ps) for ps in plastic_states]
+        H_snap        = copy(H_arr)
+        α_prev_snap   = copy(α_prev)
+        Δα_snap       = copy(Δα_cycle)
         sh_step_start = sh
         uh_step_start = uh
 
+        function rollback_step!()
+            copy_plastic_states!(plastic_states, step_plastic)
+            copyto!(H_arr, H_snap)
+            copyto!(α_prev, α_prev_snap)
+            copyto!(Δα_cycle, Δα_snap)
+            sh = sh_step_start
+            uh = uh_step_start
+        end
+
         try
+            stagger_converged = false
+            last_res = Inf
             for _ in 1:max_stagger
-                copy_plastic_states!(plastic_states, plastic_step_start)
+                copy_plastic_states!(plastic_states, step_plastic)
 
                 uh = solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω,
                                        uh, cpc, mat, C_tensor, η_stab;
@@ -294,11 +305,16 @@ function run_simulation()
                                            Gc=GcI, l0=l0, αT=αT,
                                            cache=s_cache, H_key=H_trial, f_key=f_arr,
                                            f_field=f_field_cycle)
-                res = norm(get_free_dof_values(sh_new) - get_free_dof_values(sh)) /
-                      (norm(get_free_dof_values(sh_new)) + 1e-10)
+                last_res = norm(get_free_dof_values(sh_new) - get_free_dof_values(sh)) /
+                           (norm(get_free_dof_values(sh_new)) + 1e-10)
                 sh = sh_new
-                res < stagger_tol && break
+                if last_res < stagger_tol
+                    stagger_converged = true
+                    break
+                end
             end
+
+            stagger_converged || throw(StaggerNonConvergenceError(last_res, max_stagger))
 
             copyto!(H_arr, H_trial)
             eval_driving!(ψ_t, α_curr, uh, sh, plastic_states)
@@ -307,14 +323,17 @@ function run_simulation()
                 α_prev[i] = α_curr[i]
             end
         catch e
-            if e isa EquilibriumNonConvergenceError && depth < 4
-                @warn "CT substep ($(f_from) -> $(f_to)) did not converge; bisecting (depth=$(depth + 1))"
-                copy_plastic_states!(plastic_states, plastic_step_start)
-                sh = sh_step_start
-                uh = uh_step_start
+            rollback_step!()
+            if (e isa EquilibriumNonConvergenceError || e isa StaggerNonConvergenceError) && depth < 4
+                @warn "CT substep ($(f_from) -> $(f_to)) did not converge ($(typeof(e))); bisecting (depth=$(depth + 1))"
                 f_mid = 0.5 * (f_from + f_to)
-                advance_substep!(f_from, f_mid, Δα_cycle, f_field_cycle, depth + 1)
-                advance_substep!(f_mid, f_to, Δα_cycle, f_field_cycle, depth + 1)
+                try
+                    advance_substep!(f_from, f_mid, Δα_cycle, f_field_cycle, depth + 1)
+                    advance_substep!(f_mid, f_to, Δα_cycle, f_field_cycle, depth + 1)
+                catch e2
+                    rollback_step!()
+                    rethrow(e2)
+                end
             else
                 rethrow(e)
             end

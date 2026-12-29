@@ -110,17 +110,25 @@ end
 """
     track_crack_tip_x(sh, Ω, x0, y_crack, l0; tol=0.5)
 
-Track the crack tip position along the x-axis (for horizontal cracks).
+Track the crack tip position along the x-axis (for horizontal cracks) using
+cell-vertex coordinates and local DOF values, so both Dirichlet-constrained
+fields and higher-order Lagrange elements are indexed safely.
 """
 function track_crack_tip_x(sh, Ω, x0::Float64, y_crack::Float64,
                            l0::Float64; tol::Float64 = 0.5)
-    coords = get_node_coordinates(Ω)
-    s_vals = get_free_dof_values(sh)
-    x_max  = x0
-    for i in eachindex(s_vals)
-        x, y = coords[i][1], coords[i][2]
-        if x > x0 - l0 && abs(y - y_crack) < 2.0 * l0 && s_vals[i] > tol
-            x_max = max(x_max, x)
+    cell_coords = get_cell_coordinates(Ω)
+    cell_dofs   = get_cell_dof_values(sh)
+    cc = array_cache(cell_coords)
+    cd = array_cache(cell_dofs)
+    x_max = x0
+    for i in 1:num_cells(Ω)
+        verts = getindex!(cc, cell_coords, i)
+        dofs  = getindex!(cd, cell_dofs, i)
+        @inbounds for j in eachindex(verts)
+            x, y = verts[j][1], verts[j][2]
+            if x > x0 - l0 && abs(y - y_crack) < 2.0 * l0 && dofs[j] > tol
+                x_max = max(x_max, x)
+            end
         end
     end
     return x_max
@@ -129,17 +137,24 @@ end
 """
     track_crack_tip_y(sh, Ω, y0, x_crack, l0; tol=0.5)
 
-Track the crack tip position along the y-axis (for vertical cracks, e.g. SENB).
+Track the crack tip position along the y-axis (for vertical cracks, e.g. SENB)
+using cell-vertex coordinates and local DOF values.
 """
 function track_crack_tip_y(sh, Ω, y0::Float64, x_crack::Float64,
                            l0::Float64; tol::Float64 = 0.5)
-    coords = get_node_coordinates(Ω)
-    s_vals = get_free_dof_values(sh)
-    y_max  = y0
-    for i in eachindex(s_vals)
-        x, y = coords[i][1], coords[i][2]
-        if y > y0 - l0 && abs(x - x_crack) < 2.0 * l0 && s_vals[i] > tol
-            y_max = max(y_max, y)
+    cell_coords = get_cell_coordinates(Ω)
+    cell_dofs   = get_cell_dof_values(sh)
+    cc = array_cache(cell_coords)
+    cd = array_cache(cell_dofs)
+    y_max = y0
+    for i in 1:num_cells(Ω)
+        verts = getindex!(cc, cell_coords, i)
+        dofs  = getindex!(cd, cell_dofs, i)
+        @inbounds for j in eachindex(verts)
+            x, y = verts[j][1], verts[j][2]
+            if y > y0 - l0 && abs(x - x_crack) < 2.0 * l0 && dofs[j] > tol
+                y_max = max(y_max, y)
+            end
         end
     end
     return y_max

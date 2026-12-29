@@ -7,8 +7,13 @@
 # Environment overrides (optional):
 #   HP_CASE=force|disp|both   which case(s) to run (default: both)
 #   HP_TARGET=<n>             target physical cycles (default: 140 force / 400 disp)
+#   HP_JUMP=<n>               cycle-jump size after ramp cycles (default: 1, cycle-by-cycle)
 #   HP_HFINE=<x>              hole-edge element size [mm] (default: 0.08)
 #   HP_AT=<x>                 fatigue threshold alpha_T [N/mm^2] (default: 100.0)
+#   HP_SNAP=list              comma-separated snapshot cycles (optional)
+#   HP_MAX_PICARD=<n>         Picard+AA iterations before Newton fallback (default: 60)
+#   HP_MAX_NEWTON=<n>         max consistent-tangent Newton iterations (default: 30)
+#   HP_AA_DEPTH=<n>           Anderson acceleration depth (default: 5)
 #   HP_OUT=<dir>              output base directory (default: results_hole_plate)
 # ============================================================================
 
@@ -22,8 +27,7 @@ ENV["GKSwstype"] = "100"
 using Plots; gr(show=false)
 using DelimitedFiles
 
-include(joinpath(@__DIR__, "..", "src", "ElastoPlasticFatiguePF.jl"))
-using .ElastoPlasticFatiguePF
+using ElastoPlasticFatiguePF
 
 # ============================================================================
 # Parameters (Section 4.1)
@@ -31,8 +35,14 @@ using .ElastoPlasticFatiguePF
 const E_mod  = 213.0e3;  const ν_val = 0.33
 const λ_lame = E_mod*ν_val/((1+ν_val)*(1-2ν_val))
 const μ_lame = E_mod/(2*(1+ν_val))
+const K_bulk = λ_lame + 2.0 * μ_lame / 3.0
 const σ_y0 = 100.0; const n_hard = 0.1
 const mat = MaterialData(E_mod, ν_val, σ_y0, n_hard)
+const C_ELASTIC_2D = SymFourthOrderTensorValue(
+    λ_lame + 2.0 * μ_lame, 0.0,    λ_lame,
+    0.0,                   μ_lame, 0.0,
+    λ_lame,                0.0,    λ_lame + 2.0 * μ_lame
+)
 
 const l_0 = 0.3; const Gc_val = 54.0; const η_stab = 1e-10
 const α_T = parse(Float64, get(ENV, "HP_AT", "100.0"))
@@ -44,9 +54,14 @@ const h_coarse = 1.2; const refine_dist = 16.0
 const n_steps_quarter = 10          # 10 + 20 + 10 = 40 substeps per cycle (Fig. 6)
 const f_max = 125.0; const f_min = -25.0
 const u_max_load = 0.018; const u_min_load = -0.006
-const cycle_jump = 10; const n_ramp_cycles = 5
-const tol_am = 1e-3; const max_am_iter = 20
-const max_picard = 200; const tol_picard = 1e-4; const aa_depth = 5
+const cycle_jump = parse(Int, get(ENV, "HP_JUMP", "1"))
+@assert cycle_jump >= 1 "HP_JUMP must be >= 1"
+const n_ramp_cycles = 5
+const tol_am = 1e-3; const max_am_iter = 40; const max_bisect_depth = 5
+const max_picard = parse(Int, get(ENV, "HP_MAX_PICARD", "60"))
+const max_newton = parse(Int, get(ENV, "HP_MAX_NEWTON", "30"))
+const tol_picard = 1e-4
+const aa_depth = parse(Int, get(ENV, "HP_AA_DEPTH", "5"))
 const quad_degree = 4
 const OUTPUT_BASE = get(ENV, "HP_OUT", "results_hole_plate")
 
@@ -163,7 +178,7 @@ function rm_local(e11, e22, e12, ep11, ep22, ep12, ep33, ep_eq)
     lo = 0.0
     hi = f_trial / (3.0 * μ_lame)
     Δγ = 0.5 * hi
-    tol = 1e-9 * max(σ_y0, 1.0)
+    tol = 1e-11 * max(σ_y0, 1.0)
     converged = false
     for _ in 1:60
         epk  = ep_eq + Δγ
@@ -200,6 +215,90 @@ function rm_local(e11, e22, e12, ep11, ep22, ep12, ep33, ep_eq)
     return (ep11_n, ep22_n, ep12_n, ep33_n, ep_new, ψp_v, ψe_v, σeq_n)
 end
 
+"""
+    rm_local_with_tangent(e11, e22, e12, ep11, ep22, ep12, ep33, ep_eq)
+
+Return the same updated plastic state as `rm_local` plus the exact 2D plane-strain
+algorithmic consistent tangent `SymFourthOrderTensorValue{2,Float64,9}` for
+Newton--Raphson equilibrium refinement.
+"""
+function rm_local_with_tangent(e11, e22, e12, ep11, ep22, ep12, ep33, ep_eq)
+    ee11 = e11 - ep11; ee22 = e22 - ep22; ee12 = e12 - ep12; ee33 = -ep33
+    tr = ee11 + ee22 + ee33
+    s11_tr = λ_lame*tr + 2μ_lame*ee11; s22_tr = λ_lame*tr + 2μ_lame*ee22
+    s33_tr = λ_lame*tr + 2μ_lame*ee33; s12_tr = 2μ_lame*ee12
+    σm = (s11_tr + s22_tr + s33_tr) / 3
+    d11 = s11_tr - σm; d22 = s22_tr - σm; d33 = s33_tr - σm; d12 = s12_tr
+    J2 = 0.5*(d11^2 + d22^2 + d33^2) + d12^2; σeq_tr = sqrt(3J2)
+    σy_c = yield_stress(mat, ep_eq)
+    f_trial = σeq_tr - σy_c
+    if f_trial <= 0.0 || σeq_tr < 1e-10
+        ψp_v = plastic_strain_energy(mat, ep_eq)
+        ψe_v = tensile_elastic_strain_energy_components(ee11, ee22, ee12, ee33, λ_lame, μ_lame)
+        return (ep11, ep22, ep12, ep33, ep_eq, ψp_v, ψe_v, σeq_tr, C_ELASTIC_2D)
+    end
+
+    lo = 0.0
+    hi = f_trial / (3.0 * μ_lame)
+    Δγ = 0.5 * hi
+    tol = 1e-11 * max(σ_y0, 1.0)
+    converged = false
+    for _ in 1:60
+        epk  = ep_eq + Δγ
+        σy_k = yield_stress(mat, epk)
+        fv   = (σeq_tr - 3.0 * μ_lame * Δγ) - σy_k
+        if abs(fv) < tol
+            converged = true
+            break
+        end
+        if fv > 0.0
+            lo = Δγ
+        else
+            hi = Δγ
+        end
+        dσy = yield_stress_derivative(mat, epk)
+        dR  = -3.0 * μ_lame - dσy
+        Δγ_new = abs(dR) > 1e-15 ? (Δγ - fv / dR) : 0.5 * (lo + hi)
+        Δγ = (lo < Δγ_new < hi) ? Δγ_new : 0.5 * (lo + hi)
+        if (hi - lo) <= 1e-14 * max(1.0, hi)
+            converged = true
+            break
+        end
+    end
+    (!converged || !isfinite(Δγ)) && error("rm_local_with_tangent failed to converge (σeq_tr=$(σeq_tr), Δγ=$(Δγ))")
+
+    fac = σeq_tr > 1e-14 ? 1.5 * Δγ / σeq_tr : 0.0
+    ep11_n = ep11 + fac*d11; ep22_n = ep22 + fac*d22
+    ep33_n = ep33 + fac*d33; ep12_n = ep12 + fac*d12
+    ee11_n = e11 - ep11_n; ee22_n = e22 - ep22_n; ee12_n = e12 - ep12_n; ee33_n = -ep33_n
+    ψe_v   = tensile_elastic_strain_energy_components(ee11_n, ee22_n, ee12_n, ee33_n, λ_lame, μ_lame)
+    ep_new = ep_eq + Δγ
+    ψp_v   = plastic_strain_energy(mat, ep_new)
+    σeq_n  = max(σeq_tr - 3.0 * μ_lame * Δγ, 0.0)
+
+    # Exact 2D plane-strain algorithmic consistent tangent (Simo & Taylor 1985)
+    Hp = yield_stress_derivative(mat, ep_new)
+    θ  = max(1.0 - 3.0 * μ_lame * Δγ / σeq_tr, 0.0)
+    θb = θ - Hp / (3.0 * μ_lame + Hp)
+    inv_n = sqrt(1.5) / σeq_tr
+    n11 = d11 * inv_n; n22 = d22 * inv_n; n12 = d12 * inv_n
+    A_t = K_bulk - (2.0 / 3.0) * μ_lame * θ
+    B_t = 2.0 * μ_lame * θ
+    C_t = 2.0 * μ_lame * θb
+    c1111 = A_t + B_t - C_t * n11 * n11
+    c2222 = A_t + B_t - C_t * n22 * n22
+    c1122 = A_t       - C_t * n11 * n22
+    c1112 =           - C_t * n11 * n12
+    c2212 =           - C_t * n22 * n12
+    c1212 = μ_lame * θ - C_t * n12 * n12
+    C_alg = SymFourthOrderTensorValue(
+        c1111, c1112, c1122,
+        c1112, c1212, c2212,
+        c1122, c2212, c2222
+    )
+    return (ep11_n, ep22_n, ep12_n, ep33_n, ep_new, ψp_v, ψe_v, σeq_n, C_alg)
+end
+
 # ============================================================================
 # Mesh (with 0D boundary endpoints tagged for GridapGmsh)
 # ============================================================================
@@ -224,9 +323,10 @@ function create_mesh(msh_file)
     gmsh.model.addPhysicalGroup(1, [lb], 1);   gmsh.model.setPhysicalName(1, 1, "bottom")
     gmsh.model.addPhysicalGroup(0, [p1, p2], 11); gmsh.model.setPhysicalName(0, 11, "bottom_pts")
     gmsh.model.addPhysicalGroup(1, [ll], 2);   gmsh.model.setPhysicalName(1, 2, "left")
-    gmsh.model.addPhysicalGroup(0, [p4, p5], 12); gmsh.model.setPhysicalName(0, 12, "left_pts")
+    gmsh.model.addPhysicalGroup(0, [p5], 12);  gmsh.model.setPhysicalName(0, 12, "left_pts")
     gmsh.model.addPhysicalGroup(1, [lt], 3);   gmsh.model.setPhysicalName(1, 3, "top")
-    gmsh.model.addPhysicalGroup(0, [p3, p4], 13); gmsh.model.setPhysicalName(0, 13, "top_pts")
+    gmsh.model.addPhysicalGroup(0, [p3], 13);  gmsh.model.setPhysicalName(0, 13, "top_pts")
+    gmsh.model.addPhysicalGroup(0, [p4], 14);  gmsh.model.setPhysicalName(0, 14, "corner_tl")
 
     gmsh.model.mesh.field.add("Distance", 1)
     gmsh.model.mesh.field.setNumbers(1, "CurvesList", [lh])
@@ -263,6 +363,35 @@ function update_plasticity!(st::HoleState, snap::PlasticSnapshot,
             rm_local(eq[1,1], eq[2,2], eq[1,2],
                      st.εp11[gid0], st.εp22[gid0], st.εp12[gid0],
                      st.εp33[gid0], st.εp_eq[gid0])
+        h_val = ψe + η_plastic * ψp
+        @inbounds for iq in 1:nqp
+            gid = o + iq
+            st.εp11[gid] = ep11; st.εp22[gid] = ep22
+            st.εp12[gid] = ep12; st.εp33[gid] = ep33; st.εp_eq[gid] = epeq
+            st.ψe[gid] = ψe; st.ψp[gid] = ψp; st.σeq[gid] = σeq
+            st.HI[gid] = max(st.HI[gid], h_val)
+        end
+    end
+    compute_σp!(st)
+end
+
+function update_plasticity_with_tangent!(st::HoleState, snap::PlasticSnapshot,
+                                         offsets, nqp_cell, uh, cpc,
+                                         C_cells::Vector{SymFourthOrderTensorValue{2,Float64,9}})
+    restore_plastic!(st, snap)
+    ε_v = evaluate(ε(uh), cpc)
+    cε  = array_cache(ε_v)
+    nc  = length(offsets)
+    for ic in 1:nc
+        eq   = getindex!(cε, ε_v, ic)[1]
+        o    = offsets[ic]
+        nqp  = nqp_cell[ic]
+        gid0 = o + 1
+        (ep11, ep22, ep12, ep33, epeq, ψp, ψe, σeq, C_alg) =
+            rm_local_with_tangent(eq[1,1], eq[2,2], eq[1,2],
+                                  st.εp11[gid0], st.εp22[gid0], st.εp12[gid0],
+                                  st.εp33[gid0], st.εp_eq[gid0])
+        C_cells[ic] = C_alg
         h_val = ψe + η_plastic * ψp
         @inbounds for iq in 1:nqp
             gid = o + iq
@@ -327,13 +456,47 @@ function solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st::HoleState, snap::PlasticSnaps
     a(u, v) = ∫(gs_cf * (λ_lame*tr(ε(u))*tr(ε(v)) + 2μ_lame*(ε(u)⊙ε(v)))) * dΩ
 
     s_cur = get_free_dof_values(s_field)
+    s_dir = get_dirichlet_dof_values(get_fe_space(s_field))
+    ndofs = num_free_dofs(V)
+    op_key = (λ_lame, μ_lame)
+
+    space_changed = (u_cache.V_ref !== V) ||
+                    (u_cache.dΩ_ref !== nothing && u_cache.dΩ_ref !== dΩ) ||
+                    (length(u_cache.b_ext) != ndofs)
+    if space_changed
+        u_cache.assem        = SparseMatrixAssembler(U, V)
+        u_cache.V_ref        = V
+        u_cache.dΩ_ref       = dΩ
+        u_cache.A            = nothing
+        u_cache.F            = nothing
+        u_cache.use_cholesky = true
+        resize!(u_cache.b_ext, ndofs)
+        resize!(u_cache.b_p, ndofs)
+        resize!(u_cache.b_new, ndofs)
+        resize!(u_cache.Au, ndofs)
+        empty!(u_cache.s_cached)
+        empty!(u_cache.s_dir_cached)
+        u_cache.C_cached = nothing
+        u_cache.η_cached = NaN
+    elseif u_cache.dΩ_ref === nothing
+        u_cache.dΩ_ref = dΩ
+    end
+
     assem = u_cache.assem
     b_ext = u_cache.b_ext
     b_p   = u_cache.b_p
     b_new = u_cache.b_new
     Au    = u_cache.Au
 
-    if u_cache.A !== nothing && length(u_cache.s_cached) == length(s_cur) && u_cache.s_cached == s_cur
+    cache_hit = u_cache.A !== nothing &&
+                u_cache.V_ref === V &&
+                u_cache.dΩ_ref === dΩ &&
+                u_cache.C_cached == op_key &&
+                u_cache.η_cached === η_stab &&
+                length(u_cache.s_cached) == length(s_cur) && u_cache.s_cached == s_cur &&
+                length(u_cache.s_dir_cached) == length(s_dir) && u_cache.s_dir_cached == s_dir
+
+    if cache_hit
         A = u_cache.A
         F = u_cache.F
         u_cache.hits += 1
@@ -365,6 +528,13 @@ function solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st::HoleState, snap::PlasticSnaps
             resize!(u_cache.s_cached, length(s_cur))
         end
         copyto!(u_cache.s_cached, s_cur)
+        if length(u_cache.s_dir_cached) != length(s_dir)
+            resize!(u_cache.s_dir_cached, length(s_dir))
+        end
+        copyto!(u_cache.s_dir_cached, s_dir)
+        u_cache.C_cached = op_key
+        u_cache.η_cached = η_stab
+        u_cache.dΩ_ref   = dΩ
         u_cache.factorizations += 1
         A = u_cache.A
         F = u_cache.F
@@ -415,6 +585,8 @@ function solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st::HoleState, snap::PlasticSnaps
     converged    = false
     rel_res      = Inf
     rel_res_best = Inf
+    rel_res_min  = Inf
+    u_best_pic   = copy(u_free)
     u_change     = Inf
     iters_used   = 0
 
@@ -428,6 +600,11 @@ function solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st::HoleState, snap::PlasticSnaps
         denom_r = max(norm(b_new), norm(Au), 1e-12)
         rel_res = norm(Au .- b_new) / denom_r
 
+        if rel_res < rel_res_min
+            rel_res_min = rel_res
+            copyto!(u_best_pic, u_free)
+        end
+
         if rel_res < tol_picard && (it == 1 || rel_res < 1e-12 || u_change < tol_picard)
             converged = true
             break
@@ -436,23 +613,120 @@ function solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st::HoleState, snap::PlasticSnaps
         g_u = F \ b_new
         r_u = g_u .- u_free
 
+        if it == max_picard
+            u_change = norm(r_u) / (norm(g_u) + 1e-12)
+            break
+        end
+
         if aa_depth > 0 && it > 2 && rel_res > 10.0 * rel_res_best
             empty!(ΔU); empty!(ΔR)
             u_prev_aa = nothing
             r_prev_aa = nothing
+            rel_res_best = rel_res
             u_next = g_u
         else
             u_next = anderson_step!(ΔU, ΔR, u_free, g_u, r_u, u_prev_aa, r_prev_aa, aa_depth)
             u_prev_aa = u_free
             r_prev_aa = r_u
-        end
-        if rel_res < rel_res_best
-            rel_res_best = rel_res
+            if rel_res < rel_res_best
+                rel_res_best = rel_res
+            end
         end
 
         u_change = norm(u_next .- u_free) / (norm(u_next) + 1e-12)
         u_free   = u_next
         uh_c     = FEFunction(U, u_free)
+    end
+
+    # Consistent-tangent Newton-Raphson fallback with backtracking line search
+    # Handles low-hardening force-controlled yielding where elastic Picard stalls.
+    if !converged && max_newton > 0
+        u_free   = copy(u_best_pic)
+        uh_c     = FEFunction(U, u_free)
+        u_change = Inf
+        C_cells  = Vector{SymFourthOrderTensorValue{2,Float64,9}}(undef, length(offsets))
+        r_vec   = Vector{Float64}(undef, ndofs)
+        u_try   = Vector{Float64}(undef, ndofs)
+        u_ls    = Vector{Float64}(undef, ndofs)
+
+        for nit in 1:max_newton
+            iters_used = max_picard + nit
+            update_plasticity_with_tangent!(st, snap, offsets, nqp_cell, uh_c, cpc, C_cells)
+            assemble_total_rhs!(b_new)
+            mul!(Au, A, u_free)
+            @. r_vec = Au - b_new
+            denom_r = max(norm(b_new), norm(Au), 1e-12)
+            res_norm = norm(r_vec)
+            rel_res  = res_norm / denom_r
+
+            if rel_res < tol_picard && (rel_res < 1e-10 || u_change < tol_picard)
+                converged = true
+                break
+            end
+
+            C_cf = CellData.CellField(C_cells, Ω)
+            a_tan(du, v) = ∫(gs_cf * ((C_cf ⊙ ε(du)) ⊙ ε(v))) * dΩ
+            K_tan = assemble_matrix(assem, collect_cell_matrix(U, V, a_tan(u_basis, v_basis)))
+
+            Δu = try
+                cholesky(Symmetric(K_tan)) \ (-r_vec)
+            catch
+                try
+                    lu(K_tan) \ (-r_vec)
+                catch
+                    break
+                end
+            end
+            all(isfinite, Δu) || break
+
+            # Backtracking line search minimizing ||R(u + α Δu)||_2
+            accepted = false
+            best_ls_res = Inf
+            best_α = 0.0
+            α = 1.0
+            for _ in 1:8
+                @. u_try = u_free + α * Δu
+                uh_try = FEFunction(U, u_try)
+                update_plasticity!(st, snap, offsets, nqp_cell, uh_try, cpc)
+                assemble_total_rhs!(b_new)
+                mul!(Au, A, u_try)
+                res_try = norm(Au .- b_new)
+                if res_try < best_ls_res
+                    best_ls_res = res_try
+                    best_α = α
+                    copyto!(u_ls, u_try)
+                end
+                if res_try < (1.0 - 1e-4 * α) * res_norm || res_try / max(norm(b_new), norm(Au), 1e-12) < tol_picard
+                    accepted = true
+                    copyto!(u_ls, u_try)
+                    break
+                end
+                α *= 0.5
+            end
+
+            if !accepted && best_ls_res >= res_norm
+                # No descent achieved; stop Newton so caller can bisect the load substep
+                break
+            end
+
+            u_change = norm(u_ls .- u_free) / (norm(u_ls) + 1e-12)
+            copyto!(u_free, u_ls)
+            uh_c = FEFunction(U, u_free)
+            if !accepted
+                # Re-sync plastic state to u_ls when best step wasn't the final trial
+                update_plasticity!(st, snap, offsets, nqp_cell, uh_c, cpc)
+                assemble_total_rhs!(b_new)
+                mul!(Au, A, u_free)
+                rel_res = norm(Au .- b_new) / max(norm(b_new), norm(Au), 1e-12)
+            else
+                rel_res = norm(Au .- b_new) / max(norm(b_new), norm(Au), 1e-12)
+            end
+
+            if rel_res < tol_picard && (rel_res < 1e-10 || u_change < tol_picard)
+                converged = true
+                break
+            end
+        end
     end
 
     if !converged
@@ -494,16 +768,17 @@ end
 function run_simulation(case_name, is_force, N_target)
     outdir = joinpath(OUTPUT_BASE, case_name); mkpath(outdir)
     println("\n" * "="^60)
-    println("  HOLE PLATE: $(uppercase(case_name)) control (N_target=$(N_target), αT=$(α_T))")
+    println("  HOLE PLATE: $(uppercase(case_name)) control (N_target=$(N_target), jump=$(cycle_jump), αT=$(α_T))")
     println("="^60)
 
     msh_file = joinpath(outdir, "mesh.msh")
     create_mesh(msh_file)
     model = GmshDiscreteModel(msh_file)
     labels = get_face_labeling(model)
-    add_tag_from_tags!(labels, "bottom_all", ["bottom", "bottom_pts"])
-    add_tag_from_tags!(labels, "left_all",   ["left",   "left_pts"])
-    add_tag_from_tags!(labels, "top_all",    ["top",    "top_pts"])
+    add_tag_from_tags!(labels, "bottom_all",    ["bottom", "bottom_pts"])
+    add_tag_from_tags!(labels, "left_all",      ["left",   "left_pts", "corner_tl"])
+    add_tag_from_tags!(labels, "left_interior", ["left",   "left_pts"])
+    add_tag_from_tags!(labels, "top_interior",  ["top",    "top_pts"])
 
     Ω = Triangulation(model)
     @assert num_cell_dims(Ω) == 2 && num_cells(Ω) > 0 "Mesh generation produced no 2D triangles"
@@ -532,11 +807,13 @@ function run_simulation(case_name, is_force, N_target)
         U_builder = lv -> U0
     else
         V = TestFESpace(model, reffe_u; conformity=:H1,
-            dirichlet_tags=["bottom_all", "left_all", "top_all"],
-            dirichlet_masks=[(false, true), (true, false), (false, true)])
-        U0 = TrialFESpace(V, [VectorValue(0.0, 0.0), VectorValue(0.0, 0.0), VectorValue(0.0, 0.0)])
+            dirichlet_tags=["bottom_all", "left_interior", "top_interior", "corner_tl"],
+            dirichlet_masks=[(false, true), (true, false), (false, true), (true, true)])
+        U0 = TrialFESpace(V, [VectorValue(0.0, 0.0), VectorValue(0.0, 0.0),
+                              VectorValue(0.0, 0.0), VectorValue(0.0, 0.0)])
         load_term = lv -> nothing
-        U_builder = lv -> TrialFESpace(V, [VectorValue(0.0, 0.0), VectorValue(0.0, 0.0), VectorValue(0.0, lv)])
+        U_builder = lv -> TrialFESpace(V, [VectorValue(0.0, 0.0), VectorValue(0.0, 0.0),
+                                           VectorValue(0.0, lv),  VectorValue(0.0, lv)])
     end
     uh = FEFunction(U0, zeros(num_free_dofs(U0)))
 
@@ -545,7 +822,10 @@ function run_simulation(case_name, is_force, N_target)
 
     lmin = is_force ? f_min : u_min_load
     lmax = is_force ? f_max : u_max_load
-    snap_targets = is_force ? (20, 80, 140) : (20, 210, 400)
+    snap_env = strip(get(ENV, "HP_SNAP", ""))
+    snap_targets = isempty(snap_env) ?
+                   (is_force ? (20, 80, 140) : (20, 210, 400)) :
+                   Tuple(parse.(Int, split(snap_env, ",")))
 
     # Smooth triangular load cycle matching Fig. 6: 0 -> lmax -> lmin -> 0 (40 substeps)
     seg1 = range(0.0,  lmax, length=n_steps_quarter + 1)[2:end]
@@ -558,37 +838,84 @@ function run_simulation(case_name, is_force, N_target)
         U = U_builder(lv_to)
         step_snap     = snapshot_plastic(st)
         ψd_old_snap   = copy(st.ψd_old)
+        Δα_snap       = copy(Δα_cycle)
         sh_step_start = sh
         uh_step_start = uh
 
+        function rollback_step!()
+            restore_plastic!(st, step_snap)
+            compute_σp!(st)
+            copyto!(st.ψd_old, ψd_old_snap)
+            copyto!(Δα_cycle, Δα_snap)
+            sh = sh_step_start
+            uh = uh_step_start
+        end
+
         try
+            am_converged = false
+            last_am_err  = Inf
             for _ in 1:max_am_iter
                 sv_old = copy(get_free_dof_values(sh))
                 uh = solve_u_hole!(uh, V, U, dΩ, Ω, cpc, st, step_snap,
                                    offsets, nqp_cell, w_norm, sh, load_term(lv_to), u_cache)
                 sh_new = solve_s_hole!(sh_step_start, V_s, S_s, dΩ, Ω, st,
                                        offsets, nqp_cell, w_norm, s_cache)
-                am_err = norm(get_free_dof_values(sh_new) - sv_old) /
-                         (norm(get_free_dof_values(sh_new)) + 1e-14)
+                last_am_err = norm(get_free_dof_values(sh_new) - sv_old) /
+                              (norm(get_free_dof_values(sh_new)) + 1e-14)
                 sh = sh_new
-                am_err < tol_am && break
+                if last_am_err < tol_am
+                    am_converged = true
+                    break
+                end
             end
+            am_converged || throw(StaggerNonConvergenceError(last_am_err, max_am_iter))
             accumulate_fatigue!(st, offsets, nqp_cell, sh, cpc, Δα_cycle)
         catch e
-            if e isa EquilibriumNonConvergenceError && depth < 4
-                @warn "Hole plate ($(case_name)) substep ($(lv_from) -> $(lv_to)) did not converge; bisecting (depth=$(depth + 1))"
-                restore_plastic!(st, step_snap)
-                compute_σp!(st)
-                copyto!(st.ψd_old, ψd_old_snap)
-                sh = sh_step_start
-                uh = uh_step_start
+            rollback_step!()
+            if (e isa EquilibriumNonConvergenceError || e isa StaggerNonConvergenceError) && depth < max_bisect_depth
+                @warn "Hole plate ($(case_name)) substep ($(lv_from) -> $(lv_to)) did not converge ($(typeof(e))); bisecting (depth=$(depth + 1))"
                 lv_mid = 0.5 * (lv_from + lv_to)
-                advance_substep!(lv_from, lv_mid, Δα_cycle, depth + 1)
-                advance_substep!(lv_mid, lv_to, Δα_cycle, depth + 1)
+                try
+                    advance_substep!(lv_from, lv_mid, Δα_cycle, depth + 1)
+                    advance_substep!(lv_mid, lv_to, Δα_cycle, depth + 1)
+                catch e2
+                    rollback_step!()
+                    rethrow(e2)
+                end
             else
                 rethrow(e)
             end
         end
+    end
+
+    saved_snaps = Set{Int}()
+    function save_snapshot!(n_tag::Int)
+        n_tag in saved_snaps && return
+        push!(saved_snaps, n_tag)
+        s_at = evaluate(sh, cpc_snap)
+        cs = array_cache(s_at)
+        s_cell = [mean(clamp.(Float64.(getindex!(cs, s_at, i)), 0.0, 1.0)) for i in 1:num_cells(Ω)]
+        plot_cell_scalar_png(cell_coords, s_cell;
+            title="Perforated plate ($(case_name)) | N=$(n_tag)",
+            out_file=joinpath(outdir, "damage_N$(lpad(n_tag,4,'0')).png"),
+            dpi=220, cmap=:jet, vmin=0.0, vmax=1.0)
+
+        ψdrive = st.ψe .+ η_plastic .* st.ψp
+        ψcell  = qp_weighted_cell_vals(ψdrive, w_norm, offsets, nqp_cell)
+        ψmax   = quantile(ψcell, 0.98)
+        ψmax   = ψmax > 0.0 ? ψmax : max(maximum(ψcell), 1e-12)
+        plot_cell_scalar_png(cell_coords, ψcell;
+            title="Driving energy density ($(case_name)) | N=$(n_tag)",
+            out_file=joinpath(outdir, "drive_N$(lpad(n_tag,4,'0')).png"),
+            dpi=220, cmap=:turbo, vmin=0.0, vmax=ψmax)
+
+        epspeq_cf  = qp_weighted_scalar_cellfield(st.εp_eq, w_norm, offsets, nqp_cell, Ω)
+        psip_cf    = qp_weighted_scalar_cellfield(st.ψp,    w_norm, offsets, nqp_cell, Ω)
+        sigmaeq_cf = qp_weighted_scalar_cellfield(st.σeq,   w_norm, offsets, nqp_cell, Ω)
+        αbar_cf    = qp_weighted_scalar_cellfield(st.α_bar, w_norm, offsets, nqp_cell, Ω)
+        write_state_vtk(Ω, joinpath(outdir, "result_N$(lpad(n_tag,4,'0'))");
+                        d=sh, u=uh, epspeq=epspeq_cf, psip=psip_cf,
+                        sigmaeq=sigmaeq_cf, alpha_bar=αbar_cf, nsubcells=2)
     end
 
     cycle_hist = Int[]; a_hist = Float64[]; da_hist = Float64[]
@@ -602,10 +929,24 @@ function run_simulation(case_name, is_force, N_target)
         t0 = time()
 
         lv_last = 0.0
-        for lv in cycle_loads
-            advance_substep!(lv_last, lv, Δα_cycle)
-            lv_last = lv
+        collapsed = false
+        try
+            for lv in cycle_loads
+                advance_substep!(lv_last, lv, Δα_cycle)
+                lv_last = lv
+            end
+        catch e
+            if is_force && (e isa EquilibriumNonConvergenceError || e isa StaggerNonConvergenceError) &&
+               maximum(get_free_dof_values(sh)) > 0.90
+                x_tip_c = track_crack_tip_x(sh, Ω, R_hole, 0.0, l_0; tol=0.5)
+                @warn "Force-control unstable collapse after crack propagation near N_phys=$(N_phys + njump) (max(s)=$(round(maximum(get_free_dof_values(sh)), digits=4)), a=$(round(x_tip_c, digits=2)) mm); saving last converged state and stopping."
+                save_snapshot!(N_phys + 1)
+                collapsed = true
+            else
+                rethrow(e)
+            end
         end
+        collapsed && break
 
         st.α_bar .+= njump .* Δα_cycle
         N_phys += njump
@@ -622,40 +963,23 @@ function run_simulation(case_name, is_force, N_target)
         x_tip = track_crack_tip_x(sh, Ω, R_hole, 0.0, l_0; tol=0.5)
         push!(cycle_hist, N_phys); push!(a_hist, x_tip); push!(da_hist, x_tip - R_hole)
 
+        # Incrementally persist data.csv so progress survives Slurm walltime limits
+        csv_tmp = joinpath(outdir, ".data.csv.tmp")
+        writedlm(csv_tmp, hcat(cycle_hist, a_hist, da_hist), ',')
+        mv(csv_tmp, joinpath(outdir, "data.csv"); force=true)
+
         max_s = maximum(get_free_dof_values(sh))
-        @printf("  N_phys=%4d  max(s)=%.4f  max(ᾱ)=%.2f  a=%.2f mm  Δa=%.2f mm  (%.1fs)\n",
-                N_phys, max_s, maximum(st.α_bar), x_tip, x_tip - R_hole, time() - t0)
+        @printf("  N_phys=%4d  max(s)=%.4f  max(ψp)=%.2f  max(ᾱ)=%.2f  a=%.2f mm  Δa=%.2f mm  (%.1fs)\n",
+                N_phys, max_s, maximum(st.ψp), maximum(st.α_bar), x_tip, x_tip - R_hole, time() - t0)
         flush(stdout)
 
         if N_phys in snap_targets
-            s_at = evaluate(sh, cpc_snap)
-            cs = array_cache(s_at)
-            s_cell = [mean(clamp.(Float64.(getindex!(cs, s_at, i)), 0.0, 1.0)) for i in 1:num_cells(Ω)]
-            plot_cell_scalar_png(cell_coords, s_cell;
-                title="Perforated plate ($(case_name)) | N=$(N_phys)",
-                out_file=joinpath(outdir, "damage_N$(lpad(N_phys,4,'0')).png"),
-                dpi=220, cmap=:jet, vmin=0.0, vmax=1.0)
-
-            ψdrive = st.ψe .+ η_plastic .* st.ψp
-            ψcell  = qp_weighted_cell_vals(ψdrive, w_norm, offsets, nqp_cell)
-            ψmax   = quantile(ψcell, 0.98)
-            ψmax   = ψmax > 0.0 ? ψmax : max(maximum(ψcell), 1e-12)
-            plot_cell_scalar_png(cell_coords, ψcell;
-                title="Driving energy density ($(case_name)) | N=$(N_phys)",
-                out_file=joinpath(outdir, "drive_N$(lpad(N_phys,4,'0')).png"),
-                dpi=220, cmap=:turbo, vmin=0.0, vmax=ψmax)
-
-            epspeq_cf  = qp_weighted_scalar_cellfield(st.εp_eq, w_norm, offsets, nqp_cell, Ω)
-            psip_cf    = qp_weighted_scalar_cellfield(st.ψp,    w_norm, offsets, nqp_cell, Ω)
-            sigmaeq_cf = qp_weighted_scalar_cellfield(st.σeq,   w_norm, offsets, nqp_cell, Ω)
-            αbar_cf    = qp_weighted_scalar_cellfield(st.α_bar, w_norm, offsets, nqp_cell, Ω)
-            write_state_vtk(Ω, joinpath(outdir, "result_N$(lpad(N_phys,4,'0'))");
-                            d=sh, u=uh, epspeq=epspeq_cf, psip=psip_cf,
-                            sigmaeq=sigmaeq_cf, alpha_bar=αbar_cf, nsubcells=2)
+            save_snapshot!(N_phys)
         end
 
         if x_tip >= L_half - 2.0 * l_0
             println("  Ligament fractured (x_tip=$(round(x_tip, digits=2)) mm).")
+            save_snapshot!(N_phys)
             break
         end
     end

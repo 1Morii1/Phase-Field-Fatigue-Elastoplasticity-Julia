@@ -12,10 +12,22 @@ function Base.showerror(io::IO, e::EquilibriumNonConvergenceError)
               "(rel_res=$(e.rel_res), u_change=$(e.u_change))")
 end
 
-# ---- Reusable CHOLMOD + CSC + exact-d cache for displacement solves ----
+struct StaggerNonConvergenceError <: Exception
+    res::Float64
+    iters::Int
+end
+
+function Base.showerror(io::IO, e::StaggerNonConvergenceError)
+    print(io, "Staggered loop did not converge in $(e.iters) iterations " *
+              "(res=$(e.res))")
+end
+
+# ---- Reusable CHOLMOD + CSC + exact-operator cache for displacement solves ----
 
 mutable struct DisplacementCache
     assem::Any
+    V_ref::Any
+    dΩ_ref::Any
     A::Union{Nothing, SparseMatrixCSC{Float64,Int}}
     F::Any
     use_cholesky::Bool
@@ -24,6 +36,9 @@ mutable struct DisplacementCache
     b_new::Vector{Float64}
     Au::Vector{Float64}
     s_cached::Vector{Float64}
+    s_dir_cached::Vector{Float64}
+    C_cached::Any
+    η_cached::Float64
     hits::Int
     factorizations::Int
 end
@@ -32,10 +47,10 @@ function DisplacementCache(U_u, V_u)
     assem = SparseMatrixAssembler(U_u, V_u)
     ndofs = num_free_dofs(V_u)
     return DisplacementCache(
-        assem, nothing, nothing, true,
+        assem, V_u, nothing, nothing, nothing, true,
         zeros(Float64, ndofs), zeros(Float64, ndofs),
         zeros(Float64, ndofs), zeros(Float64, ndofs),
-        Float64[], 0, 0
+        Float64[], Float64[], nothing, NaN, 0, 0
     )
 end
 
@@ -254,6 +269,8 @@ function solve_equilibrium(
     a(u, v) = ∫(g_cf * (C_tensor ⊙ ε(u)) ⊙ ε(v)) * dΩ
 
     s_cur = get_free_dof_values(sh)
+    s_dir = get_dirichlet_dof_values(get_fe_space(sh))
+    ndofs = num_free_dofs(V_u)
     local A::SparseMatrixCSC{Float64,Int}
     local F
     local assem
@@ -263,12 +280,43 @@ function solve_equilibrium(
     local Au::Vector{Float64}
 
     if cache !== nothing
+        space_changed = (cache.V_ref !== V_u) ||
+                        (cache.dΩ_ref !== nothing && cache.dΩ_ref !== dΩ) ||
+                        (length(cache.b_ext) != ndofs)
+        if space_changed
+            cache.assem        = SparseMatrixAssembler(U_u, V_u)
+            cache.V_ref        = V_u
+            cache.dΩ_ref       = dΩ
+            cache.A            = nothing
+            cache.F            = nothing
+            cache.use_cholesky = true
+            resize!(cache.b_ext, ndofs)
+            resize!(cache.b_p, ndofs)
+            resize!(cache.b_new, ndofs)
+            resize!(cache.Au, ndofs)
+            empty!(cache.s_cached)
+            empty!(cache.s_dir_cached)
+            cache.C_cached = nothing
+            cache.η_cached = NaN
+        elseif cache.dΩ_ref === nothing
+            cache.dΩ_ref = dΩ
+        end
+
         assem = cache.assem
         b_ext = cache.b_ext
         b_p   = cache.b_p
         b_new = cache.b_new
         Au    = cache.Au
-        if cache.A !== nothing && length(cache.s_cached) == length(s_cur) && cache.s_cached == s_cur
+
+        cache_hit = cache.A !== nothing &&
+                    cache.V_ref === V_u &&
+                    cache.dΩ_ref === dΩ &&
+                    cache.C_cached == C_tensor &&
+                    cache.η_cached === η_stab &&
+                    length(cache.s_cached) == length(s_cur) && cache.s_cached == s_cur &&
+                    length(cache.s_dir_cached) == length(s_dir) && cache.s_dir_cached == s_dir
+
+        if cache_hit
             A = cache.A
             F = cache.F
             cache.hits += 1
@@ -285,13 +333,19 @@ function solve_equilibrium(
                 resize!(cache.s_cached, length(s_cur))
             end
             copyto!(cache.s_cached, s_cur)
+            if length(cache.s_dir_cached) != length(s_dir)
+                resize!(cache.s_dir_cached, length(s_dir))
+            end
+            copyto!(cache.s_dir_cached, s_dir)
+            cache.C_cached = C_tensor
+            cache.η_cached = η_stab
+            cache.dΩ_ref   = dΩ
             cache.factorizations += 1
             A = cache.A
             F = cache.F
         end
     else
         assem = SparseMatrixAssembler(U_u, V_u)
-        ndofs = num_free_dofs(V_u)
         b_ext = zeros(Float64, ndofs)
         b_p   = zeros(Float64, ndofs)
         b_new = zeros(Float64, ndofs)
@@ -375,19 +429,26 @@ function solve_equilibrium(
         g_u = F \ b_new
         r_u = g_u .- u_free
 
-        # Safeguard against Anderson overshoot: restart history if residual grew sharply
+        # On the final failed iteration, keep (uh, plastic_work) paired consistently
+        if it == max_picard
+            u_change = norm(r_u) / (norm(g_u) + 1e-12)
+            break
+        end
+
+        # Safeguard against Anderson overshoot: restart history and reset best residual
         if aa_depth > 0 && it > 2 && rel_res > 10.0 * rel_res_best
             empty!(ΔU); empty!(ΔR)
             u_prev_aa = nothing
             r_prev_aa = nothing
+            rel_res_best = rel_res
             u_next = g_u
         else
             u_next = anderson_step!(ΔU, ΔR, u_free, g_u, r_u, u_prev_aa, r_prev_aa, aa_depth)
             u_prev_aa = u_free
             r_prev_aa = r_u
-        end
-        if rel_res < rel_res_best
-            rel_res_best = rel_res
+            if rel_res < rel_res_best
+                rel_res_best = rel_res
+            end
         end
 
         u_change = norm(u_next .- u_free) / (norm(u_next) + 1e-12)
@@ -409,30 +470,21 @@ function solve_equilibrium(
 end
 
 """
-    solve_displacement(sh, plastic_states, u_val, V_u, U_u, dΩ, Ω,
-                       uh_prev, u_prev, cell_points, mat, C_tensor,
-                       η_stab, u_max; max_picard=100, picard_tol=1e-4,
-                       strict=true, aa_depth=5, cache=nothing) -> FEFunction
+    build_qp_info(Ω, degree) -> (offsets, nqp_cell, total_nqp)
 
-Single-step elastoplastic equilibrium solve for the prescribed `U_u`.
+Compute per-cell quadrature-point offsets for flat-array state storage.
 """
-function solve_displacement(
-    sh, plastic_states,
-    u_val::Float64, V_u, U_u, dΩ, Ω,
-    uh_prev, u_prev::Float64,
-    cell_points,
-    mat::MaterialData,
-    C_tensor,
-    η_stab::Float64,
-    u_max::Float64;
-    max_picard::Int = 100,
-    picard_tol::Float64 = 1e-4,
-    strict::Bool = true,
-    aa_depth::Int = 5,
-    cache::Union{Nothing, DisplacementCache} = nothing
-)
-    return solve_equilibrium(sh, plastic_states, V_u, U_u, dΩ, Ω, uh_prev,
-                             cell_points, mat, C_tensor, η_stab;
-                             max_picard=max_picard, picard_tol=picard_tol,
-                             strict=strict, aa_depth=aa_depth, cache=cache)
+function build_qp_info(Ω, degree)
+    quad   = CellQuadrature(Ω, degree)
+    coords = collect(get_data(get_cell_points(quad)))
+    nc     = length(coords)
+    offsets  = zeros(Int, nc)
+    nqp_cell = zeros(Int, nc)
+    running  = 0
+    for i in 1:nc
+        offsets[i]  = running
+        nqp_cell[i] = length(coords[i])
+        running    += nqp_cell[i]
+    end
+    return offsets, nqp_cell, running
 end

@@ -21,8 +21,7 @@ ENV["GKSwstype"] = "100"
 using Plots; gr(show=false)
 using DelimitedFiles
 
-include(joinpath(@__DIR__, "..", "src", "ElastoPlasticFatiguePF.jl"))
-using .ElastoPlasticFatiguePF
+using ElastoPlasticFatiguePF
 
 # ============================================================================
 # Parameters (Section 4.4)
@@ -165,8 +164,7 @@ function run_simulation()
     println("  Nodes: $(num_vertices(model)), Elements: $(n_cells)")
     flush(stdout)
 
-    plastic_states     = [PlasticStateData() for _ in 1:n_cells]
-    plastic_step_start = [PlasticStateData() for _ in 1:n_cells]
+    plastic_states = [PlasticStateData() for _ in 1:n_cells]
     H_arr   = zeros(Float64, n_cells)
     H_trial = zeros(Float64, n_cells)
     ᾱ_acc   = zeros(Float64, n_cells)
@@ -191,13 +189,27 @@ function run_simulation()
 
     function advance_substep!(u_from::Float64, u_to::Float64, depth::Int = 0)
         U_cur = TrialFESpace(V_u, [u_bot, u_bot, x -> u_load(x, u_to)])
-        copy_plastic_states!(plastic_step_start, plastic_states)
+        step_plastic  = [copy_plastic_state(ps) for ps in plastic_states]
+        H_snap        = copy(H_arr)
+        ᾱ_snap        = copy(ᾱ_acc)
+        α_prev_snap   = copy(α_prev)
         sh_step_start = sh
         uh_step_start = uh
 
+        function rollback_step!()
+            copy_plastic_states!(plastic_states, step_plastic)
+            copyto!(H_arr, H_snap)
+            copyto!(ᾱ_acc, ᾱ_snap)
+            copyto!(α_prev, α_prev_snap)
+            sh = sh_step_start
+            uh = uh_step_start
+        end
+
         try
+            stagger_converged = false
+            last_res = Inf
             for _ in 1:max_stagger
-                copy_plastic_states!(plastic_states, plastic_step_start)
+                copy_plastic_states!(plastic_states, step_plastic)
 
                 uh = solve_equilibrium(sh, plastic_states, V_u, U_cur, dΩ, Ω,
                                        uh, cpc, mat, C_tensor, η_stab;
@@ -216,13 +228,12 @@ function run_simulation()
                     H_trial[i] = max(H_arr[i], ψ_t[i])
 
                     s_qps  = getindex!(cs, s_qp, i)
-                    s_mean = 0.0
+                    g_mean = 0.0
                     nqp    = length(s_qps)
                     @inbounds for q in 1:nqp
-                        s_mean += clamp(Float64(s_qps[q]), 0.0, 1.0)
+                        g_mean += g_degradation(clamp(Float64(s_qps[q]), 0.0, 1.0), η_stab)
                     end
-                    s_cell = s_mean / max(nqp, 1)
-                    gs = (1.0 - s_cell)^2 + η_stab
+                    gs = g_mean / max(nqp, 1)
                     αi = gs * ψ_t[i]
                     α_trial[i] = αi
                     ᾱ_t = ᾱ_acc[i] + max(αi - α_prev[i], 0.0)
@@ -236,24 +247,47 @@ function run_simulation()
                                            Gc=Gc, l0=l0, αT=αT,
                                            cache=s_cache, H_key=H_trial, f_key=f_trial,
                                            f_field=ff)
-                res = norm(get_free_dof_values(sh_new) - get_free_dof_values(sh)) /
-                      (norm(get_free_dof_values(sh_new)) + 1e-10)
+                last_res = norm(get_free_dof_values(sh_new) - get_free_dof_values(sh)) /
+                           (norm(get_free_dof_values(sh_new)) + 1e-10)
                 sh = sh_new
-                res < stagger_tol && break
+                if last_res < stagger_tol
+                    stagger_converged = true
+                    break
+                end
+            end
+
+            stagger_converged || throw(StaggerNonConvergenceError(last_res, max_stagger))
+
+            # Commit fatigue increment using the converged phase field sh
+            s_qp_end = evaluate(sh, cpc)
+            cs_end   = array_cache(s_qp_end)
+            for i in 1:n_cells
+                s_qps  = getindex!(cs_end, s_qp_end, i)
+                g_mean = 0.0
+                nqp    = length(s_qps)
+                @inbounds for q in 1:nqp
+                    g_mean += g_degradation(clamp(Float64(s_qps[q]), 0.0, 1.0), η_stab)
+                end
+                αi = (g_mean / max(nqp, 1)) * ψ_t[i]
+                α_trial[i] = αi
+                ᾱ_trial[i] = ᾱ_acc[i] + max(αi - α_prev[i], 0.0)
             end
 
             copyto!(H_arr, H_trial)
             copyto!(ᾱ_acc, ᾱ_trial)
             copyto!(α_prev, α_trial)
         catch e
-            if e isa EquilibriumNonConvergenceError && depth < 4
-                @warn "SENB substep ($(u_from) -> $(u_to)) did not converge; bisecting (depth=$(depth + 1))"
-                copy_plastic_states!(plastic_states, plastic_step_start)
-                sh = sh_step_start
-                uh = uh_step_start
+            rollback_step!()
+            if (e isa EquilibriumNonConvergenceError || e isa StaggerNonConvergenceError) && depth < 4
+                @warn "SENB substep ($(u_from) -> $(u_to)) did not converge ($(typeof(e))); bisecting (depth=$(depth + 1))"
                 u_mid = 0.5 * (u_from + u_to)
-                advance_substep!(u_from, u_mid, depth + 1)
-                advance_substep!(u_mid, u_to, depth + 1)
+                try
+                    advance_substep!(u_from, u_mid, depth + 1)
+                    advance_substep!(u_mid, u_to, depth + 1)
+                catch e2
+                    rollback_step!()
+                    rethrow(e2)
+                end
             else
                 rethrow(e)
             end
@@ -270,6 +304,11 @@ function run_simulation()
 
         a_total = track_crack_tip_y(sh, Ω, notch_depth, x_load, l0)
         push!(cycle_hist, cur); push!(a_hist, a_total); push!(da_hist, a_total - notch_depth)
+
+        # Incrementally persist data.csv so progress survives Slurm walltime limits
+        csv_tmp = joinpath(OUTPUT_DIR, ".data.csv.tmp")
+        writedlm(csv_tmp, hcat(cycle_hist, a_hist, da_hist), ',')
+        mv(csv_tmp, joinpath(OUTPUT_DIR, "data.csv"); force=true)
 
         if cur in SNAP_CYCLES
             s_at = evaluate(sh, cpc)

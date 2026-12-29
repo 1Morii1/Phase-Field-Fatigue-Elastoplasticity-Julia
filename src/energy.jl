@@ -8,7 +8,7 @@ Amor volumetric--deviatoric split (3D plane strain):
   ψ_e⁺ = K/2 ⟨tr(ε_e)⟩₊² + G |dev(ε_e)|²
 """
 function tensile_elastic_strain_energy(
-    ε_total::SymTensorValue{2,Float64,3},#2阶3*3张量
+    ε_total::SymTensorValue{2,Float64,3},
     plastic::PlasticStateData,
     mat::MaterialData
 )
@@ -45,25 +45,4 @@ Component-level interface used by the QP-based state management path.
     m      = trεe / 3.0
     dev_norm2 = (εe11 - m)^2 + (εe22 - m)^2 + (εe33 - m)^2 + 2.0 * εe12^2
     return 0.5 * K * tr_pos^2 + G * dev_norm2
-end
-
-# ---- principal-strain helpers (for Miehe split) ----
-
-function principal_strains_2D(ε::SymTensorValue{2,Float64,3})
-    ε11, ε12, ε22 = ε[1,1], ε[1,2], ε[2,2]
-    trace_ε = ε11 + ε22
-    det_ε   = ε11 * ε22 - ε12^2
-    disc    = sqrt(max(0.0, (trace_ε / 2.0)^2 - det_ε))
-    return trace_ε / 2.0 + disc, trace_ε / 2.0 - disc
-end
-
-# ---- history variable ----
-
-"""
-    update_history_variable(H_old, ψ_total) -> (Bool, Float64)
-
-Irreversibility enforcement for Gridap `update_state!`: H = max(H_old, ψ_e⁺ + β ψ_p) (Eq. 18).
-"""
-@inline function update_history_variable(H_old::Real, ψ_total::Real)
-    return (true, max(H_old, ψ_total))
 end

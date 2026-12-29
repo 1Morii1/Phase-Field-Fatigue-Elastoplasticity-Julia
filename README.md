@@ -38,11 +38,12 @@ Based on:
 │   ├── ElastoPlasticFatiguePF.jl  # Module entry point & exports
 │   ├── materials.jl               # MaterialData, power-law & linear hardening, ψ_p
 │   ├── plasticity.jl              # Plane-strain 3D J2 radial return mapping
-│   ├── energy.jl                  # Amor strain-energy decomposition & history update
+│   ├── energy.jl                  # Amor strain-energy decomposition
 │   ├── phasefield.jl              # AT2 phase-field solver, PhaseFieldCache, f(ᾱ)
-│   ├── solver.jl                  # CHOLMOD + AA(5) equilibrium solver & DisplacementCache
-│   ├── projection.jl              # L2 projection & QP-level helpers
+│   ├── solver.jl                  # CHOLMOD + AA(5) equilibrium solver, caches & QP helpers
 │   └── visualization.jl           # Batched PNG contours, VTK export, crack-tip tracking
+├── test/
+│   └── runtests.jl                # Unit tests (constitutive, solver, caches) & SENT smoke test
 └── examples/
     ├── SENT.jl                    # Single-edge notched tension (Section 4.2)
     ├── compact_tension.jl         # Compact tension specimen (Section 4.3)
@@ -54,12 +55,20 @@ Based on:
 
 ## Installation
 
-Requires **Julia 1.9+** (tested on Julia 1.12 / 1.13).
+Requires **Julia 1.10+** (required by `Gridap 0.20`; tested on Julia 1.12 / 1.13).
 
 ```bash
 git clone https://github.com/1Morii1/Phase-Field-Fatigue-Elastoplasticity-Julia.git
 cd Phase-Field-Fatigue-Elastoplasticity-Julia
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
+```
+
+## Running Tests
+
+Run the unit test suite (constitutive return mapping, Amor energy split, solver caching/rollback, phase-field irreversibility, and a coarse-mesh SENT smoke test):
+
+```bash
+julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
 ---
@@ -98,7 +107,7 @@ Optional overrides: `TPB_CYCLES` (default `350`), `TPB_HFINE` (default `0.08`), 
 julia --project=. examples/hole_plate.jl
 ```
 
-Optional overrides: `HP_CASE` (`force`, `disp`, or `both`, default `both`), `HP_TARGET` (default `140` force / `400` disp), `HP_HFINE` (default `0.08`), `HP_AT` (default `100.0`), `HP_OUT` (default `results_hole_plate`).
+Optional overrides: `HP_CASE` (`force`, `disp`, or `both`, default `both`), `HP_TARGET` (default `140` force / `400` disp), `HP_JUMP` (cycle-jump size after ramp cycles, default `1` for cycle-by-cycle), `HP_HFINE` (default `0.08`), `HP_AT` (default `100.0`), `HP_SNAP` (comma-separated snapshot cycles), `HP_MAX_PICARD` (default `60`, iterations before consistent-tangent Newton-Raphson fallback), `HP_MAX_NEWTON` (default `30`), `HP_AA_DEPTH` (default `5`), `HP_OUT` (default `results_hole_plate`).
 
 ### Quick Coarse-Mesh Smoke Run Example (PowerShell)
 
@@ -122,9 +131,9 @@ Each benchmark writes to its `OUTPUT_DIR`:
 
 ## Implementation Notes
 
-- **Element order**: All four examples currently use first-order P1 Lagrangian triangles (`ReferenceFE(..., 1)`), with constant strain per cell and exact 6-point Gauss quadrature preserved for fatigue accumulation in `hole_plate.jl`.
-- **Plasticity normalization & energy split**: The code implements the physically consistent classical $J_2$ yield criterion ($F = \tilde{\sigma}_{\mathrm{eq}} - \kappa(\alpha_p)$, $\Delta\alpha_p = \Delta\gamma$) and 3D plane-strain Amor split ($K = \lambda + \frac{2}{3}G$ with $\varepsilon^e_{33} = -\varepsilon^p_{33}$).
-- **Cycle-jump**: `compact_tension.jl` and `hole_plate.jl` use fixed cycle-jump after 5 warm-up cycles (automatically truncated to land exactly on snapshot and target cycles). `SENT.jl` and `three_point_bending.jl` resolve every cycle explicitly.
+- **Element order & linear solver**: All four examples currently use first-order P1 Lagrangian triangles (`ReferenceFE(..., 1)`) and CHOLMOD sparse Cholesky (`cholesky!`), rather than the paper's Section 3.4 description of P2 triangles with MUMPS. Constant strain per cell is used in `src/solver.jl`, while exact 6-point Gauss quadrature is preserved for fatigue accumulation in `hole_plate.jl`. In `hole_plate.jl`, equilibrium uses cached Picard + safeguarded Anderson acceleration `AA(m)` with an automatic fallback to exact 2D plane-strain $J_2$ consistent-tangent Newton-Raphson (backtracking line search) for low-hardening force-controlled yielding.
+- **Plasticity normalization & energy split**: The code implements the physically consistent classical $J_2$ yield criterion ($F = \tilde{\sigma}_{\mathrm{eq}} - \kappa(\alpha_p)$, $\Delta\alpha_p = \Delta\gamma$) and 3D plane-strain Amor split ($K = \lambda + \frac{2}{3}G$ with $\varepsilon^e_{33} = -\varepsilon^p_{33}$), resolving the $\sqrt{2/3}$ / 2D-$K_d$ convention mismatch in the manuscript text.
+- **Cycle-jump & validation status**: `compact_tension.jl` (default `CT_CYCLES=20000`; paper Section 4.3 runs up to `60000`, configurable via `CT_CYCLES`) uses fixed cycle-jump after 5 warm-up cycles (Algorithm 1 style, truncated to land on snapshot and target cycles), rather than the paper's adaptive third-order Algorithm 2. `SENT.jl`, `three_point_bending.jl`, and `hole_plate.jl` (default `HP_JUMP=1`, configurable via `HP_JUMP`) resolve every cycle explicitly so low-cycle cyclic plastic energy $\psi^p$ is not skipped. Both equilibrium and staggered non-convergence trigger transactional load-substep bisection. Full-mesh cluster validation matches the paper closely on SENB (`a = 6.881 mm` vs `~6.5 mm` at `N = 350`, Fig. 14) and perforated plate (`disp`: `Δa = 1.40 / 3.11 mm` at `N = 210 / 400`; `force`: `Δa = 0.49 / 1.20 mm` at `N = 80 / 112` before unstable ligament fracture at `N = 113`, Fig. 7).
 
 ---
 

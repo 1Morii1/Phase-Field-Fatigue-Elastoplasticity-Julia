@@ -1,5 +1,6 @@
-# Simulation outputs
+# Simulation outputs & cluster bundles
 results_*/
+cluster_dist/
 *.msh
 *.vtu
 *.vtp
